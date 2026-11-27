@@ -82,9 +82,9 @@ data class MultimodalLiveExportConfig(
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
     val fullWebsocketUrlWithKey: String = "",
     val restStreamEndpoint: String =
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:streamGenerateContent?alt=sse",
-    val activeLiveModel: String = "models/gemini-3.1-flash-live-preview",
-    val fallbackStreamModel: String = "models/gemini-2.5-flash-native-audio-preview-12-2025",
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse",
+    val activeLiveModel: String = "models/gemini-3.8-live",
+    val fallbackStreamModel: String = "models/gemini-3.8-flash",
     val setupHandshakeJson: String = "",
     val setupPayloadJson: String = "",
     val toolsDeclarationJson: String = "",
@@ -123,7 +123,7 @@ data class MultimodalLiveSessionState(
     val lastToolExecuted: String = "লাইভ ভয়েস, ক্যামেরা ও ৪-দিকের স্ক্রিন কন্ট্রোল প্রস্তুত",
     val lastCopiedLabel: String = "",
     val liveStreamingPartialReply: String = "",
-    val activeModelName: String = "models/gemini-3.1-flash-live-preview",
+    val activeModelName: String = "models/gemini-3.8-live",
     val activeVoiceName: String = "Charon",
     val activeVoiceTitleBn: String = "Charon • মেইন ছেলে ভয়েস (আসল মানুষের মতো স্পষ্ট)",
     val micSensitivityBoost: Float = 2.8f,
@@ -171,13 +171,11 @@ class MultimodalLiveService(
     @Volatile
     private var lastAudioChunkPlayedAtMs: Long = 0L
 
-    // Live model candidates: if one is rejected before setup completes, the next one is tried automatically.
+    // Live model candidates: dynamically resolved first, then latest verified Gemini Live models.
     private var liveModelCandidates: List<String> = listOf(
         "models/gemini-3.8-live",
-        "models/gemini-3.1-flash-live-preview",
-        "models/gemini-2.5-flash-native-audio-preview-12-2025",
-        "models/gemini-2.5-flash-native-audio-preview-09-2025",
-        "models/gemini-live-2.5-flash-preview"
+        "models/gemini-3.5-flash-live",
+        "models/gemini-3.1-flash-live-preview"
     )
     @Volatile private var modelIndex = 0
     private val wsBidiModel: String get() = liveModelCandidates[modelIndex.coerceIn(0, liveModelCandidates.size - 1)]
@@ -336,6 +334,20 @@ class MultimodalLiveService(
         "Ask the most powerful Gemini model (it also sees the current screen) to plan a HARD or multi-step task or to recover when you are stuck/failing. Returns a numbered action plan.",
         listOf("goal" to "What you are trying to achieve and what went wrong, if anything"), listOf("goal"))
 
+    private fun autonomousAgentDecl() = toolDecl(
+        "autonomous_agent",
+        "BOSS-GATED AUTONOMOUS REACT BRAIN v5.0: Use ONLY when the Boss explicitly orders a multi-step autonomous task such as pulling code from Google Drive or GitHub, inspecting/checking/running code in the built-in Terminal, auto-fixing bugs, checking unread WhatsApp/Telegram/SMS messages & OTPs, running network/system diagnostics, or purging local phone caches into 100% Google Drive-Only storage. Runs autonomously step-by-step and automatically pauses for Boss approval on risky actions.",
+        listOf("goal" to "Exact Boss order in Bangla or English to execute autonomously"),
+        listOf("goal")
+    )
+
+    private fun agentTerminalDecl() = toolDecl(
+        "agent_terminal",
+        "Run a direct command inside Archer's built-in Agent Terminal (drive ls/cat/write/purge-local, gh repo/ls/cat/commits/issues, msg list/search/otp, code check/run/save, run js/json, net ping/get, sys status/storage) or open the Terminal UI.",
+        listOf("command" to "Exact terminal CLI command (or 'OPEN' to open the built-in Terminal)"),
+        listOf("command")
+    )
+
     private fun appsContextBlock(): String = try {
         "\n\nINSTALLED APPS ON THIS PHONE (you know all of them; open by exact name): " + InstalledAppsIndex.summary(context, 160)
     } catch (_: Exception) { "" }
@@ -471,27 +483,13 @@ class MultimodalLiveService(
         emptyList()
     )
 
-    private fun makeImageWithGeminiDecl() = toolDecl(
-        "make_image_with_gemini",
-        "Nano Banana ('gemini-2.5-flash-image') Dedicated Image Studio: Automatically switches to the Dedicated Image Studio page, expands short/Bangla commands into a cinematic 8K English prompt, and calls the official gemini-2.5-flash-image endpoint (with 30s timeout and 2x retry). Supports creating new images or editing the currently displayed image by voice (edit_existing='true'). Stages the image in preview and asks the user before saving to Download/archer/ or 5TB Google Drive.",
+    private fun executeSmartRoutineDecl() = toolDecl(
+        "execute_smart_routine",
+        "Execute a real multi-step Android Smart Routine immediately: Morning Briefing (time, battery, unread notifications, Google Drive sync), Focus & Silent Shield (vibrate, low ring volume, silent execution, noise filter), System & Battery Tune-Up (self-diagnostics, turbo UI speed, flashlight off), or Notification Auto-Assist Triage (summarize unread alerts with strict OTP safety gate).",
         listOf(
-            "prompt" to "User's image request or voice edit instruction (Bangla or English)",
-            "edit_existing" to "Set 'true' to edit/modify the currently displayed image in Image Studio, or 'false' to generate a brand-new image"
+            "routine" to "One of: MORNING_BRIEFING, FOCUS_SHIELD, SYSTEM_TUNEUP, NOTIFICATION_TRIAGE"
         ),
-        listOf("prompt")
-    )
-
-    private fun cloudBotEngineDecl() = toolDecl(
-        "cloud_bot_engine",
-        "Super-Powerful Autonomous Cloud Bots (stored and executed using the user's 5TB Google Drive '/AI_OS_Memory/Cloud_Bots'): Create and run background bots for Web/Price/Site Monitoring, Auto-Message Assistant, or Scheduled Task Runner.",
-        listOf(
-            "name" to "Bot name (e.g. 'Price Monitor Bot', 'Auto Reply Bot')",
-            "bot_type" to "One of: WEB_PRICE_SITE_MONITOR, AUTO_MESSAGE_ASSISTANT, SCHEDULED_TASK_RUNNER",
-            "target_url_or_app" to "Target website URL or app name (e.g. 'https://example.com', 'WhatsApp')",
-            "instruction" to "Exact monitoring or automation instruction for the bot",
-            "interval_minutes" to "Optional check interval in minutes (default '30')"
-        ),
-        listOf("name", "bot_type", "instruction")
+        listOf("routine")
     )
 
     private fun generateMusicLyriaDecl() = toolDecl(
@@ -657,13 +655,13 @@ class MultimodalLiveService(
 
     private fun voiceBiometricsControlDecl() = toolDecl(
         "voice_biometrics_control",
-        "Advanced Biometric Speaker Identification, Mood & Tone Detection, Noise Calibration, Anti-Spoofing Shield, Role Permissions & Owner Voice Lock (`VoiceBiometricsEngine`).",
+        "Deep Acoustic Biometric Speaker Identification (Owner Boss, Male, Female, Child), 5-Step Calibration, Auto-Learning, Recorded/Phone-Speaker Anti-Spoofing Shield & Role Access (`VoiceBiometricsEngine`).",
         listOf(
-            "operation" to "One of: ENROLL_BOSS_VOICE, ENROLL_GUEST_VOICE, WHO_IS_SPEAKING, GET_MOOD_AND_TELEMETRY, UPDATE_GENDER_PERCEPTION, SET_VOICE_LOCK, SET_ANTI_SPOOF_STRICT, CALIBRATE_NOISE, SET_SPEAKER_ROLE, DELETE_VOICE_PROFILE",
+            "operation" to "One of: ENROLL_BOSS_VOICE, ENROLL_GUEST_VOICE, WHO_IS_SPEAKING, GET_MOOD_AND_TELEMETRY, UPDATE_GENDER_PERCEPTION, SET_VOICE_LOCK, SET_ANTI_SPOOF_STRICT, SET_AUTO_LEARNING, CALIBRATE_NOISE, SET_SPEAKER_ROLE, DELETE_VOICE_PROFILE",
             "speaker_name" to "Name of the speaker to enroll, assign role, or delete (e.g. 'বস', 'সিয়াম', 'রাহাত', 'মীম')",
             "speaker_role" to "When operation='SET_SPEAKER_ROLE': OWNER_BOSS, TRUSTED_FAMILY, GUEST_FRIEND, or RESTRICTED_CHILD",
             "gender_hint" to "Optional gender/age perception from live audio: MALE ('ছেলে'), FEMALE ('মেয়ে'), or CHILD ('শিশু')",
-            "lock_enabled" to "When operation='SET_VOICE_LOCK' or 'SET_ANTI_SPOOF_STRICT': 'ON' or 'OFF'"
+            "lock_enabled" to "When operation='SET_VOICE_LOCK', 'SET_ANTI_SPOOF_STRICT', or 'SET_AUTO_LEARNING': 'ON' or 'OFF'"
         ),
         listOf("operation")
     )
@@ -679,23 +677,23 @@ class MultimodalLiveService(
         .put(saveLocalMemoryDecl())
         .put(searchLocalMemoryDecl())
         .put(googleDriveCloudOsDecl())
-        .put(cloudBotEngineDecl())
+        .put(executeSmartRoutineDecl())
         .put(voiceBiometricsControlDecl())
         .put(notificationAndOtpAssistDecl())
         .put(hardwareAndCameraControlDecl())
         .put(
             JSONObject().apply {
                 put("name", "phone_action")
-                put("description", "Hybrid Action Engine (Deep-Link + Accessibility + Vision): open apps via Android Intents, navigate screens, control volume/settings, or perform non-destructive UI navigation (scroll, swipe, back, home, read screen). NOTE: For final action buttons (Send, Install, Submit, Delete, Pay), ALWAYS use prepare_and_highlight first!")
+                put("description", "Hybrid Action Engine (Deep-Link + Accessibility + Vision): open apps via Android Intents, navigate screens, control volume/settings, or perform non-destructive UI navigation (scroll, swipe, back, home, read screen). NOTE: For final destructive or payment buttons (Pay, Delete, Submit), ALWAYS use prepare_and_highlight first!")
                 put("parameters", JSONObject().apply {
                     put("type", "OBJECT")
                     put("properties", JSONObject().apply {
                         put("action", JSONObject().put("type", "STRING").put("description",
-                            "One of: OPEN_APP, INSTALL_APP_PLAYSTORE, WHATSAPP_AUTOMATION, TELEGRAM_AUTOMATION, CHROME_WEB_ACTION, DOWNLOAD_FILE_MEDIA, SCREEN_UI_CONTROL, SCAN_CONTACT_OR_SCREEN, SHARE_ARCHER_FILE, GENERATE_CODE_PROJECT, CLEAR_RECENT_APPS, TOGGLE_SYSTEM_SETTING, SET_VOLUME, ANALYZE_APP_OR_SITE, SELF_HEAL_OR_UPDATE, PLAY_MUSIC, STOP_MUSIC, DIAL_NUMBER, SEND_MESSAGE, SEND_EMAIL, SET_ALARM, SET_TIMER, OPEN_SETTINGS, READ_NOTIFICATIONS, READ_DEVICE_STATUS"))
+                            "One of: OPEN_APP, INSTALL_APP_PLAYSTORE, WHATSAPP_AUTOMATION, TELEGRAM_AUTOMATION, CHROME_WEB_ACTION, DOWNLOAD_FILE_MEDIA, SCREEN_UI_CONTROL, SCAN_CONTACT_OR_SCREEN, CLEAR_RECENT_APPS, TOGGLE_SYSTEM_SETTING, SET_VOLUME, ANALYZE_APP_OR_SITE, SELF_HEAL_OR_UPDATE, DIAL_NUMBER, SEND_MESSAGE, SEND_EMAIL, SET_ALARM, SET_TIMER, OPEN_SETTINGS, READ_NOTIFICATIONS, READ_DEVICE_STATUS"))
                         put("target", JSONObject().put("type", "STRING").put("description",
-                            "For OPEN_APP/INSTALL_APP_PLAYSTORE: app name. For WHATSAPP_AUTOMATION/TELEGRAM_AUTOMATION/SHARE_ARCHER_FILE: contact name or phone number. For CLEAR_RECENT_APPS: app name or 'ALL'. For SET_VOLUME: MUSIC, RING, NOTIFICATION, ALARM, VOICE_CALL, SYSTEM, or ALL. For SCREEN_UI_CONTROL: exact button label to click, or 'x,y' coordinates for TAP_XY, or exact text to type when extra='TYPE'."))
+                            "For OPEN_APP/INSTALL_APP_PLAYSTORE: app name. For WHATSAPP_AUTOMATION/TELEGRAM_AUTOMATION: contact name or phone number. For CLEAR_RECENT_APPS: app name or 'ALL'. For SET_VOLUME: MUSIC, RING, NOTIFICATION, ALARM, VOICE_CALL, SYSTEM, or ALL. For SCREEN_UI_CONTROL: exact button label to click, or 'x,y' coordinates for TAP_XY, or exact text to type when extra='TYPE'."))
                         put("extra", JSONObject().put("type", "STRING").put("description",
-                            "For OPEN_APP: clean search query. For WHATSAPP_AUTOMATION/TELEGRAM_AUTOMATION: ONLY the clean message text to send. For SHARE_ARCHER_FILE: file name (e.g. 'index.html' or 'zip'). For SET_VOLUME: 0..100, UP, DOWN, MAX, MUTE, UNMUTE. For SCREEN_UI_CONTROL: CLICK, TYPE, TAP_XY, SCROLL_DOWN, SCROLL_UP, SWIPE_LEFT, SWIPE_RIGHT, BACK, HOME, RECENTS, READ_SCREEN."))
+                            "For OPEN_APP: clean search query. For WHATSAPP_AUTOMATION/TELEGRAM_AUTOMATION: ONLY the clean message text to send. For SET_VOLUME: 0..100, UP, DOWN, MAX, MUTE, UNMUTE. For SCREEN_UI_CONTROL: CLICK, TYPE, TAP_XY, SCROLL_DOWN, SCROLL_UP, SWIPE_LEFT, SWIPE_RIGHT, BACK, HOME, RECENTS, READ_SCREEN."))
                     })
                     put("required", JSONArray().put("action"))
                 })
@@ -703,17 +701,15 @@ class MultimodalLiveService(
         )
         .put(installAppDecl())
         .put(backgroundWebSearchDecl())
-        .put(makeImageWithGeminiDecl())
         .put(setAbilitySwitchDecl())
-        .put(confirmPendingSaveDecl())
         .put(saveUserMemoryDecl())
         .put(appControlDecl())
-        .put(writeCodeDecl())
-        .put(sendGeneratedFileDecl())
         .put(workflowPlaybookDecl())
         .put(uiMemoryDecl())
         .put(findAppDecl())
         .put(deepThinkDecl())
+        .put(autonomousAgentDecl())
+        .put(agentTerminalDecl())
         .put(proactiveWatchDecl())
         .put(switchPersonalityDecl())
         .put(switchVoiceOrMicPowerDecl())
@@ -738,7 +734,6 @@ class MultimodalLiveService(
             "\nACTIVE ABILITY SWITCHES IN MAIN SETTINGS (STRICTLY OBEY — When a switch is OFF, do NOT use that ability and tell the user to turn it on in Main Settings):\n" +
                 "- Silent execution: ${if (sw.silentExecution) "ON (stay quiet while working through multi-step actions; give ONE clear report at the end)" else "OFF (narrate steps as you work)"}\n" +
                 "- Background web search & Google Maps (gemini-3.8-flash): ${if (sw.backgroundWebSearch) "ON (use background_web_search tool to look up facts/places without opening browser)" else "OFF (do NOT use background web search; tell user to turn on Background web search in Main Settings)"}\n" +
-                "- Make & edit images with Gemini Nano Banana (gemini-2.5-flash-image): ${if (sw.makeImagesWithGemini) "ON (use make_image_with_gemini tool to auto-open Dedicated Image Studio and create or edit 8K HD images)" else "OFF (do NOT generate images; tell user to turn on Make images with Gemini in Main Settings)"}\n" +
                 "- Ignore background audio & Noise Cancellation: ${if (sw.ignoreBackgroundAudio) "ON (NEAR-FIELD PRIMARY SPEAKER LOCK ACTIVE — listen ONLY to the main user speaking directly into the phone. Strictly ignore any background people talking, room chatter, TV/media voices, or side conversations)" else "OFF"}\n" +
                 "- Show tap indicator: ${if (sw.showTapIndicator) "ON" else "OFF"}\n" +
                 "- Send crash reports: ${if (sw.sendCrashReports) "ON" else "OFF"}\n" +
@@ -912,12 +907,16 @@ class MultimodalLiveService(
             }
             connectDirectBidiWebSocketIfPossible()
         }
+        VoiceBiometricsEngine.setOnLiveSpeakerChangedListener { _ ->
+            pushSilentBiometricSpeakerUpdate(forceNow = true)
+        }
         startFrameCapturePump()
         startAudioPlaybackPump()
         startRealTimeAudioRecordPump()
     }
 
     fun stopLiveSession(customStatusBn: String = "গ্লোবে ট্যাপ করে কথা বলুন") {
+        VoiceBiometricsEngine.setOnLiveSpeakerChangedListener(null)
         LiveKeepAliveService.stop(context)
         ExternalMicArbiter.setGeminiLiveOwningMic(false)
         framePumpJob?.cancel()
@@ -1584,7 +1583,14 @@ class MultimodalLiveService(
                 }
                 return
             }
-            root.optJSONObject("toolCall")?.let { handleToolCall(it); return }
+            val isVoiceMatchEnrolling = VoiceBiometricsEngine.state.value.isEnrolling
+
+            root.optJSONObject("toolCall")?.let {
+                if (!isVoiceMatchEnrolling) {
+                    handleToolCall(it)
+                }
+                return
+            }
             if (root.has("goAway")) {
                 activeWebSocket?.let { handleSocketDown(it, "goAway") }
                 return
@@ -1609,24 +1615,28 @@ class MultimodalLiveService(
             sc.optJSONObject("inputTranscription")?.optString("text", "")?.takeIf { it.isNotBlank() }?.let { chunk ->
                 val isFirstChunkOfTurn = userTurnBuf.length == 0
                 userTurnBuf.append(chunk)
-                if (isFirstChunkOfTurn && _state.value.isWebSocketConnected && setupDone) {
+                if (!isVoiceMatchEnrolling && isFirstChunkOfTurn && _state.value.isWebSocketConnected && setupDone) {
                     pushLiveScreenGroundContextOnVoiceStart()
                 }
                 val fullUserText = userTurnBuf.toString().trim()
-                onUserTranscript(fullUserText)
                 VoiceBiometricsEngine.onUserTranscriptReceived(context, fullUserText)
-                checkIfUserAskedForScreenShare(fullUserText)
-                checkIfUserAskedForPowerOff(fullUserText)
+                if (!isVoiceMatchEnrolling) {
+                    onUserTranscript(fullUserText)
+                    checkIfUserAskedForScreenShare(fullUserText)
+                    checkIfUserAskedForPowerOff(fullUserText)
+                }
             }
             sc.optJSONObject("outputTranscription")?.optString("text", "")?.takeIf { it.isNotBlank() }?.let { chunk ->
-                modelTurnBuf.append(chunk)
-                val fullModelText = modelTurnBuf.toString().trim()
-                _state.value = _state.value.copy(liveStreamingPartialReply = fullModelText)
-                onLiveSpokenChunkOrReply(fullModelText, false)
+                if (!isVoiceMatchEnrolling) {
+                    modelTurnBuf.append(chunk)
+                    val fullModelText = modelTurnBuf.toString().trim()
+                    _state.value = _state.value.copy(liveStreamingPartialReply = fullModelText)
+                    onLiveSpokenChunkOrReply(fullModelText, false)
+                }
             }
 
             val parts = sc.optJSONObject("modelTurn")?.optJSONArray("parts")
-            if (parts != null) {
+            if (parts != null && !isVoiceMatchEnrolling) {
                 for (i in 0 until parts.length()) {
                     val partObj = parts.optJSONObject(i) ?: continue
                     val partText = partObj.optString("text", "").trim()
@@ -1646,6 +1656,8 @@ class MultimodalLiveService(
                         }
                     }
                 }
+            } else if (isVoiceMatchEnrolling) {
+                stopAndFlushLiveAudioTrack()
             }
 
             if (sc.optBoolean("turnComplete", false)) {
@@ -1659,9 +1671,11 @@ class MultimodalLiveService(
                 modelTurnBuf.setLength(0)
                 if (finalUser.isNotBlank()) {
                     VoiceBiometricsEngine.onUserTranscriptReceived(context, finalUser)
-                    onUserTurnCompleteForMemory?.invoke(finalUser, finalModel)
+                    if (!isVoiceMatchEnrolling) {
+                        onUserTurnCompleteForMemory?.invoke(finalUser, finalModel)
+                    }
                 }
-                if (finalModel.isNotBlank()) {
+                if (!isVoiceMatchEnrolling && finalModel.isNotBlank()) {
                     if (!hadPcmAudio && !_state.value.isSpeakerMuted) {
                         onLiveSpokenChunkOrReply(finalModel, true)
                     }
@@ -1745,6 +1759,7 @@ class MultimodalLiveService(
                 val toolName = c.optString("name")
                 val tag = "[[ACTION:${args.optString("action").uppercase()}|${args.optString("target")}|${args.optString("extra")}]]"
                 val timeoutMs = when {
+                    toolName == "autonomous_agent" -> 95_000L
                     toolName == "autonomous_screen_agent" || toolName == "prepare_and_highlight" -> 75_000L
                     toolName == "phone_action" && (
                         args.optString("action").contains("WHATSAPP", ignoreCase = true) ||
@@ -1938,13 +1953,58 @@ class MultimodalLiveService(
         } catch (_: Exception) {}
     }
 
+    @Volatile
+    private var lastBiometricPushedSig: String = ""
+
+    @Volatile
+    private var lastBiometricPushedAtMs: Long = 0L
+
     /**
-     * Pushes a fresh screenshot + lightweight Accessibility UI context note the moment the user
-     * starts speaking so Gemini Live never hallucinates stale or unseen screen content.
+     * Silently pushes the real-time speaker identity, gender (Male/Female/Child), polite Bangla addressing rule,
+     * and anti-spoofing status to Gemini Live whenever a speaker switches or begins a new utterance.
+     */
+    private fun pushSilentBiometricSpeakerUpdate(forceNow: Boolean = false) {
+        val ws = activeWebSocket ?: return
+        if (!setupDone) return
+        val now = System.currentTimeMillis()
+        val bioDirective = VoiceBiometricsEngine.buildLiveTurnSpeakerDirective()
+        if (!forceNow && bioDirective == lastBiometricPushedSig && now - lastBiometricPushedAtMs < 3500L) return
+        if (now - lastBiometricPushedAtMs < 450L) return
+        lastBiometricPushedSig = bioDirective
+        lastBiometricPushedAtMs = now
+        try {
+            val silentBioObj = JSONObject().apply {
+                put(
+                    "clientContent",
+                    JSONObject().apply {
+                        put(
+                            "turns",
+                            JSONArray().put(
+                                JSONObject().apply {
+                                    put("role", "user")
+                                    put("parts", JSONArray().put(JSONObject().put("text", bioDirective)))
+                                }
+                            )
+                        )
+                        put("turnComplete", false)
+                    }
+                )
+            }
+            ws.send(silentBioObj.toString())
+        } catch (_: Exception) {}
+    }
+
+    /**
+     * Pushes a fresh screenshot + real-time biometric speaker directive + lightweight Accessibility UI context
+     * the moment the user starts speaking so Gemini Live knows BOTH who is speaking and what is on screen.
      */
     private fun pushLiveScreenGroundContextOnVoiceStart() {
         val ws = activeWebSocket ?: return
         if (!setupDone) return
+
+        // Always inject real-time biometric speaker & addressing directive on EVERY new voice utterance!
+        pushSilentBiometricSpeakerUpdate(forceNow = true)
+
         val now = System.currentTimeMillis()
         if (now - lastScreenContextPushedAtMs < 1500L) return
         lastScreenContextPushedAtMs = now
@@ -2139,11 +2199,12 @@ class MultimodalLiveService(
                - Only speak proactively on your own (`[PROACTIVE_HUMAN_COMPANION_INITIATIVE]`) when grounded in real events (important incoming message/OTP/call or screen error). Zero random babble!
                - Never click `Pay`, `Delete`, `Install`, `Submit`, or paste an OTP (`notification_and_otp_assist`) without Boss's explicit approval.
 
-            5. STUDIO, MEMORY & HARDWARE TOOLS (`write_code`, `make_image_with_gemini`, `save_memory`, `search_memory`, `forget_memory`, `google_drive_cloud_os`, `hardware_and_camera_control`, `cloud_bot_engine`):
-               - `write_code`: creates/fixes code in Dedicated Coding Studio and auto-saves cleanly.
-               - `make_image_with_gemini`: generates/edits HD images (`edit_existing="true"` to modify current image).
-               - `save_memory` / `search_memory` / `forget_memory`: Hybrid SQLite + 5TB Google Drive (`/AI_OS_Memory`) persistent memory.
-               - `hardware_and_camera_control`: Flashlight, Volume, Brightness, Alarm, Battery, Screen/Camera switching.
+            5. OFFICIAL CLOUD BRAIN, ROUTINES & HARDWARE TOOLS (`save_memory`, `search_memory`, `forget_memory`, `google_drive_cloud_os`, `execute_smart_routine`, `notification_and_otp_assist`, `hardware_and_camera_control`, `voice_biometrics_control`):
+               - `save_memory` / `search_memory` / `forget_memory`: Hybrid local SQLite + real Google Drive Cloud Brain (`/AI_OS_Memory`) persistent memory.
+               - `execute_smart_routine`: Run real Android multi-step routines (`MORNING_BRIEFING`, `FOCUS_SHIELD`, `SYSTEM_TUNEUP`, `NOTIFICATION_TRIAGE`).
+               - `notification_and_otp_assist`: Triage incoming alerts and guard OTP codes behind explicit Boss approval.
+               - `hardware_and_camera_control`: Flashlight, Volume, Brightness, Alarm, Battery, and Screen Share control.
+               - `voice_biometrics_control`: Runs silently in the background to verify Boss vs. Guest voice roles and emotion context.
                - Whenever asked to update your own core rules (`self_heal_or_update`), promote immediately.
         """.trimIndent()
     }

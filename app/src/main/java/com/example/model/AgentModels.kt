@@ -165,7 +165,7 @@ data class AgentPlanResponse(
     val summaryTitle: String,
     val steps: List<AgentStep>,
     val autoLearnedMemory: String = "",
-    val modelUsed: String = "gemini-4-argon",
+    val modelUsed: String = "gemini-3.8-flash",
     val triggeredByWakeWord: Boolean = false,
     val timestamp: Long = System.currentTimeMillis()
 )
@@ -473,12 +473,12 @@ enum class AgentPersonalityPreset(
     ),
     CODING_TECH_GURU(
         id = "CODING_TECH_GURU",
-        titleBn = "কোডিং ও টেক গুরু (Argon-4 Architect)",
-        subtitleBn = "সফটওয়্যার ইঞ্জিনিয়ারিং, অটোমেশন ও ডিপ টেক বিশেষজ্ঞ",
+        titleBn = "সিস্টেম আর্কিটেক্ট ও টেক বিশেষজ্ঞ (Pro Architect)",
+        subtitleBn = "অটোমেশন, সিস্টেম কন্ট্রোল ও ডিপ টেক বিশেষজ্ঞ",
         liveVoiceName = "Charon",
         systemPromptDirective = """
-            ACTIVE PERSONALITY: PRINCIPAL SOFTWARE ARCHITECT & TECH GURU.
-            - Explain technical concepts, apps, websites, and code with deep mastery and clarity for "স্যার".
+            ACTIVE PERSONALITY: PRINCIPAL SYSTEMS ARCHITECT & TECH SPECIALIST.
+            - Explain technical concepts, apps, websites, and Android automation with deep mastery and clarity for "স্যার".
         """.trimIndent()
     ),
     CUSTOM(

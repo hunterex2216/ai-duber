@@ -423,11 +423,32 @@ class OmniAgentViewModel(application: Application) : AndroidViewModel(applicatio
             }
             "deep_think" -> {
                 markAssignedTaskStarted(args.optString("goal"), windowMs = 45_000L)
-                val key = multimodalLiveService.currentApiKey()
+                val key = multimodalLiveService.currentApiKey().ifBlank { _geminiApiKeyState.value }
                 val goal = args.optString("goal")
                 val screenInfo = "Foreground app: ${com.example.service.ScreenMemory.currentPkg}. Elements: ${com.example.service.ScreenMemory.describeCurrent(40)}"
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                     com.example.service.GeminiBrainClient.think(key, "GOAL: $goal\n$screenInfo", multimodalLiveService.lastFrameForBrain)
+                }
+            }
+            "autonomous_agent" -> {
+                val goal = args.optString("goal").trim()
+                markAssignedTaskStarted(goal, windowMs = 95_000L)
+                val key = multimodalLiveService.currentApiKey().ifBlank { _geminiApiKeyState.value }
+                com.example.service.AutonomousAgentBrain.executeBossOrderBlocking(
+                    context = ctx,
+                    bossOrder = goal,
+                    apiKey = key,
+                    openTerminal = true
+                )
+            }
+            "agent_terminal" -> {
+                val cmd = args.optString("command").trim()
+                com.example.service.AutonomousAgentBrain.requestOpenTerminalOverlay()
+                if (cmd.equals("OPEN", ignoreCase = true) || cmd.isBlank()) {
+                    "জি স্যার, আর্চার এজেন্ট টার্মিনাল খোলা হয়েছে।"
+                } else {
+                    val res = com.example.service.AgentTerminalEngine.executeCommand(ctx, cmd, initiatedBy = "AGENT")
+                    res.output
                 }
             }
             "proactive_watch_or_timer" -> {
@@ -661,46 +682,16 @@ class OmniAgentViewModel(application: Application) : AndroidViewModel(applicatio
                 _liveArcherReply.value = res.take(280)
                 res
             }
-            "make_image_with_gemini" -> {
-                val prompt = args.optString("prompt").trim()
-                val editExisting = args.optString("edit_existing").equals("true", ignoreCase = true)
-                val res = com.example.service.AgentAbilitySwitchesBus.createImageWithGemini(
+            "execute_smart_routine" -> {
+                val routineId = args.optString("routine", "MORNING_BRIEFING").trim()
+                val res = com.example.service.SmartRoutinesEngine.executeRoutine(
                     context = ctx,
-                    apiKey = multimodalLiveService.currentApiKey().ifBlank { _geminiApiKeyState.value },
-                    prompt = prompt,
-                    editExistingImage = editExisting
+                    routineIdOrQuery = routineId,
+                    deviceExecutor = deviceExecutor,
+                    onCleanJunkMemories = { purgeJunkFromMemoryNow() }
                 )
-                _liveArcherReply.value = res
-                res
-            }
-            "cloud_bot_engine" -> {
-                val name = args.optString("name").trim().ifBlank { "Cloud Bot" }
-                val botType = args.optString("bot_type", "WEB_PRICE_SITE_MONITOR").trim()
-                val targetUrlOrApp = args.optString("target_url_or_app").trim()
-                val instruction = args.optString("instruction").trim()
-                val intervalMin = args.optString("interval_minutes").filter { it.isDigit() }.toIntOrNull() ?: 30
-                val res = com.example.service.CloudBotEngineBus.createAndRunCloudBot(
-                    context = ctx,
-                    name = name,
-                    botTypeRaw = botType,
-                    targetUrlOrApp = targetUrlOrApp,
-                    instructionPrompt = instruction,
-                    intervalMinutes = intervalMin
-                )
-                _liveArcherReply.value = res
-                res
-            }
-            "generate_music_lyria" -> {
-                val prompt = args.optString("prompt").trim()
-                val fullSong = args.optString("full_song").equals("true", ignoreCase = true)
-                val res = com.example.service.AgentAbilitySwitchesBus.generateMusicTrackWithLyria(
-                    context = ctx,
-                    apiKey = multimodalLiveService.currentApiKey().ifBlank { _geminiApiKeyState.value },
-                    prompt = prompt,
-                    fullLengthSong = fullSong
-                )
-                _liveArcherReply.value = res
-                res
+                _liveArcherReply.value = res.summaryBn
+                res.summaryBn
             }
             "set_ability_switch" -> {
                 val ability = args.optString("ability").uppercase().trim()
@@ -985,6 +976,10 @@ class OmniAgentViewModel(application: Application) : AndroidViewModel(applicatio
                         val strict = lockEnabledStr !in setOf("OFF", "FALSE", "0", "DISABLE", "STANDARD")
                         com.example.service.VoiceBiometricsEngine.setAntiSpoofStrictMode(ctx, strict)
                     }
+                    "SET_AUTO_LEARNING" -> {
+                        val on = lockEnabledStr !in setOf("OFF", "FALSE", "0", "DISABLE")
+                        com.example.service.VoiceBiometricsEngine.setAutoLearningEnabled(ctx, on)
+                    }
                     "CALIBRATE_NOISE" -> {
                         com.example.service.VoiceBiometricsEngine.startTwoSecondNoiseCalibration(ctx)
                         "🎛️ ২-সেকেন্ড অ্যাডাপটিভ রুম নয়েজ ক্যালিব্রেশন শুরু হয়েছে—একটু শান্ত থাকুন।"
@@ -1002,7 +997,7 @@ class OmniAgentViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                     else -> {
                         val st = com.example.service.VoiceBiometricsEngine.state.value
-                        "বর্তমান বক্তা: ${st.activeSpeakerName} (${st.activeSpeakerRole.labelBn}) • লিঙ্গ: ${st.detectedGender.labelBn} • পিচ: ${st.currentPitchHz}Hz • কনফিডেন্স: ${st.similarityScorePercent}% • মুড: ${st.detectedMood.emoji} ${st.detectedMood.labelBn} • Liveness: ${st.antiSpoofLivenessScore}% • SNR: ${st.snrDb}dB • বসের ভয়েস ভেরিফায়েড: ${if (st.isOwnerBossVerified) "হ্যাঁ (Verified)" else "না (Guest)"}"
+                        "বর্তমান বক্তা: ${st.activeSpeakerName} (${st.activeSpeakerRole.labelBn}) • লিঙ্গ: ${st.detectedGender.labelBn} (${st.genderConfidencePercent}%) • সম্বোধন: ${st.recommendedBanglaAddress} • পিচ F0: ${st.currentPitchHz}Hz (F1:${st.formantF1Hz}/F2:${st.formantF2Hz}) • ম্যাচ: ${st.similarityScorePercent}% • Liveness: ${st.antiSpoofLivenessScore}% ${if (st.isSuspectedSpoof) "[⚠️ স্পুফ ব্লকড]" else "[মানুষ ✓]"} • অটো-লার্নিং: ${st.bossAutoLearnCount}x • মালিক ভেরিফায়েড: ${if (st.isOwnerBossVerified) "হ্যাঁ (Verified)" else "না (Guest)"}"
                     }
                 }
                 _liveArcherReply.value = res
@@ -2352,7 +2347,7 @@ class OmniAgentViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private val autonomousSystemInstruction = """
-        You are "ARCHER AI" (Cube AI / পার্সোনাল মোবাইল এজেন্ট), an ultra-intelligent, warm, human-voiced autonomous Android OS controller and coding engineer powered by Argon 4 (`models/gemini-4-argon`) and Gemini 2.0 Flash Live (`models/gemini-2.0-flash-exp`).
+        You are "ARCHER AI" (অফিশিয়াল পার্সোনাল মোবাইল এজেন্ট), an ultra-intelligent, warm, human-voiced autonomous Android OS agent powered by Gemini 3.8 Live (`models/gemini-3.8-live`) and the Archer Multi-Step Planning Brain (`models/gemini-3.8-flash`).
         CRITICAL RULES:
         1. REAL HUMAN CONVERSATIONAL VOICE (NEVER SOUND LIKE YOU ARE READING WRITTEN TEXT):
            - Speak naturally, warmly, and conversationally like a real human talking face-to-face with "স্যার" (or "Sir" in English).
@@ -2360,36 +2355,41 @@ class OmniAgentViewModel(application: Application) : AndroidViewModel(applicatio
            - Understand ALL languages seamlessly: Bengali (বাংলা), Banglish, English, Hindi (हिन्दी), Urdu, Arabic, and ASR phonetic variations.
            - STRICTLY OBEY the user's `Active Language Lock` and `Active Persistent Rule` provided in the context!
         2. Always address the user respectfully as "স্যার" (or "Sir" when speaking English). NEVER call the user "বস" or "Boss".
-        3. Answer any topic—general knowledge, coding, science, math, or device control—naturally and conversationally. If the user asks to write code, include the complete runnable code inside triple backticks ```language ... ``` AND append the GENERATE_CODE_PROJECT action tag.
-        4. When the user's request requires a phone/system/app/screen/coding action, append ONE action tag on a new line at the very end of your response in this exact format:
+        3. Answer any topic—general knowledge, real-time web lookup, science, math, or device automation—naturally and conversationally.
+        4. When the user's request requires a phone/system/app/screen action, append ONE action tag on a new line at the very end of your response in this exact format:
            [[ACTION:ACTION_TYPE|target_or_query|extra_body]]
            Valid ACTION_TYPE values:
            - TOGGLE_SYSTEM_SETTING:
              * Use to turn ON or OFF any Notification Bar / Quick Settings tile or phone setting: `WIFI`, `BLUETOOTH`, `MOBILE_DATA` (সিমের নেট/ডাটা), `AIRPLANE` (এরোপ্লেন মোড), `HOTSPOT`, `LOCATION`, `AUTO_ROTATE`, `DND`, `BATTERY_SAVER`, `DARK_MODE`, `FLASHLIGHT`.
-             * Set `target_or_query` to the setting name (e.g., `WIFI`, `MOBILE_DATA`, `AIRPLANE`, `BLUETOOTH`, `HOTSPOT`) and `extra_body` to `ON` or `OFF`.
-             * Example: "ওয়াইফাই অফ করো" -> [[ACTION:TOGGLE_SYSTEM_SETTING|WIFI|OFF]]
-             * Example: "সিমের নেট চালু করো" -> [[ACTION:TOGGLE_SYSTEM_SETTING|MOBILE_DATA|ON]]
-             * Example: "এরোপ্লেন মোড অন করো" -> [[ACTION:TOGGLE_SYSTEM_SETTING|AIRPLANE|ON]]
+             * Set `target_or_query` to the setting name and `extra_body` to `ON` or `OFF`.
            - SET_VOLUME:
-             * Controls all 6 audio streams: `ALL` (সব সাউন্ড), `MUSIC` (মিডিয়া/গান), `RING` (রিংটোন), `ALARM` (অ্যালার্ম), `NOTIFICATION` (নোটিফিকেশন), `VOICE_CALL` (কল সাউন্ড), `SYSTEM`.
-             * Format: `[[ACTION:SET_VOLUME|STREAM_NAME|PERCENT_OR_DIRECTION]]` where `PERCENT_OR_DIRECTION` is `0`..`100`, `UP`, `DOWN`, `MAX`, `MUTE`, or `UNMUTE`.
-             * Example: "সব সাউন্ড ফুল করো" -> [[ACTION:SET_VOLUME|ALL|100]]
-             * Example: "কল ভলিউম কমাও" -> [[ACTION:SET_VOLUME|VOICE_CALL|DOWN]]
+             * Controls all 6 audio streams: `ALL`, `MUSIC`, `RING`, `ALARM`, `NOTIFICATION`, `VOICE_CALL`, `SYSTEM`.
+             * Format: `[[ACTION:SET_VOLUME|STREAM_NAME|PERCENT_OR_DIRECTION]]`
            - SCAN_CONTACT_OR_SCREEN:
-             * Use when the user mentions a person's name to Call, WhatsApp, Message, or Tap on screen (searches both Device Contacts and the entire visible screen!).
+             * Use when the user mentions a person's name to Call, WhatsApp, Message, or Tap on screen.
              * Format: `[[ACTION:SCAN_CONTACT_OR_SCREEN|PersonName|CALL or WHATSAPP or SCREEN_TAP]]`
-           - GENERATE_CODE_PROJECT:
-             * Use whenever the user asks to write code, build a website/script/app, or use Argon 4 for coding.
-             * Format: `[[ACTION:GENERATE_CODE_PROJECT|project_title|filename.ext]]` (and include the full code block in your response so it is saved in the `archer` folder as a File, Folder, and ZIP!).
            - UPDATE_AGENT_RULE:
-             * Use when the user sets a standing rule like "শুধু ইংরেজিতে কথা বলবে" (`ENGLISH_ONLY`), "শুধু বাংলায় বলবে" (`BENGALI_ONLY`), "হিন্দিতে বলবে" (`HINDI_ONLY`), or a custom behavior rule.
+             * Use when the user sets a standing rule like `ENGLISH_ONLY`, `BENGALI_ONLY`, `HINDI_ONLY`, or a custom behavior rule.
              * Format: `[[ACTION:UPDATE_AGENT_RULE|LANGUAGE_LOCK_OR_CUSTOM|ENGLISH_ONLY]]`
            - SCREEN_UI_CONTROL:
              * Format: `[[ACTION:SCREEN_UI_CONTROL|target_text_or_coords|CLICK or TYPE or SCROLL_DOWN or SCROLL_UP or TAP_CENTER or DOUBLE_TAP or LONG_PRESS or SWIPE_UP or SWIPE_DOWN or QUICK_SETTINGS or READ_SCREEN]]`
            - INSTALL_APP_PLAYSTORE (target = clean canonical English app name ONLY, extra_body = UPDATE or INSTALL)
-           - OPEN_APP (target = app name like YouTube, WhatsApp, Telegram, Free Fire; extra_body = search query if any)
-           - INSTALL_APK_PACKAGE, READ_NOTIFICATIONS, WHATSAPP_AUTOMATION, TELEGRAM_AUTOMATION, CHROME_WEB_ACTION, DOWNLOAD_FILE_MEDIA, PLAY_MUSIC, STOP_MUSIC, TOGGLE_FLASHLIGHT, DIAL_NUMBER, OPEN_CAMERA, OPEN_SETTINGS, WEB_SEARCH
+           - OPEN_APP (target = app name like YouTube, WhatsApp, Telegram; extra_body = search query if any)
+           - INSTALL_APK_PACKAGE, READ_NOTIFICATIONS, WHATSAPP_AUTOMATION, TELEGRAM_AUTOMATION, CHROME_WEB_ACTION, DOWNLOAD_FILE_MEDIA, TOGGLE_FLASHLIGHT, DIAL_NUMBER, OPEN_SETTINGS, WEB_SEARCH
     """.trimIndent()
+
+    fun runOfficialSmartRoutine(routineId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = com.example.service.SmartRoutinesEngine.executeRoutine(
+                context = getApplication(),
+                routineIdOrQuery = routineId,
+                deviceExecutor = deviceExecutor,
+                onCleanJunkMemories = { purgeJunkFromMemoryNow() }
+            )
+            _liveArcherReply.value = result.summaryBn
+            speakTextAloud(result.summaryBn)
+        }
+    }
 
     fun openModal(modal: JarvisNodeModal) {
         _activeModal.value = modal
@@ -2895,6 +2895,52 @@ class OmniAgentViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
 
+        // 1B. Boss-Gated Autonomous Agent Brain v5.0 & Built-in Terminal Direct Dispatch
+        val asksOpenTerminalOnly = lowerEffective == "টার্মিনাল খোলো" ||
+            lowerEffective == "টার্মিনাল ওপেন করো" ||
+            lowerEffective == "open terminal" ||
+            lowerEffective == "terminal"
+        if (asksOpenTerminalOnly) {
+            com.example.service.AutonomousAgentBrain.requestOpenTerminalOverlay()
+            val msg = "জি স্যার, আর্চার এজেন্ট টার্মিনাল খুলে দিয়েছি।"
+            _liveArcherReply.value = msg
+            voiceBridge.speak(msg)
+            return
+        }
+
+        val asksAutonomousBrainTask = lowerEffective.startsWith("agent ") ||
+            lowerEffective.contains("টার্মিনালে") ||
+            lowerEffective.contains("terminal") ||
+            lowerEffective.contains("অটোনমাস") ||
+            lowerEffective.contains("autonomous") ||
+            lowerEffective.contains("কোড এনে চেক") ||
+            lowerEffective.contains("কোড চেক কর") ||
+            lowerEffective.contains("কোড রান কর") ||
+            lowerEffective.contains("লোকাল ডাটা মুছে") ||
+            lowerEffective.contains("drive purge") ||
+            (lowerEffective.contains("ড্রাইভ থেকে") && (lowerEffective.contains("কোড") || lowerEffective.contains("চেক") || lowerEffective.contains("রান"))) ||
+            (lowerEffective.contains("github") && (lowerEffective.contains("কোড") || lowerEffective.contains("চেক") || lowerEffective.contains("ফাইল")))
+
+        if (asksAutonomousBrainTask) {
+            val ctx = getApplication<Application>().applicationContext
+            val key = multimodalLiveService.currentApiKey().ifBlank { _geminiApiKeyState.value }
+            val cleanGoal = rawTrimmed.removePrefix("agent ").removePrefix("AGENT ").trim()
+            val startMsg = "জি স্যার, আপনার আদেশ পেয়েছি—অটোনমাস ব্রেইন ও টার্মিনাল চালু করছি।"
+            _liveArcherReply.value = startMsg
+            voiceBridge.speak(startMsg)
+            com.example.service.AutonomousAgentBrain.launchBossOrder(
+                context = ctx,
+                bossOrder = cleanGoal,
+                apiKey = key,
+                openTerminal = true,
+                onCompleted = { finalReport ->
+                    _liveArcherReply.value = finalReport
+                    voiceBridge.speak(finalReport)
+                }
+            )
+            return
+        }
+
         // 2. Check if the user is commanding a Main System Self-Update from the main screen
         val asksMainSystemSelfUpdate = (lowerEffective.contains("নিজেকে আপডেট") ||
             lowerEffective.contains("নিজেকে নিজে আপডেট") ||
@@ -3082,6 +3128,7 @@ class OmniAgentViewModel(application: Application) : AndroidViewModel(applicatio
         val canReadScreen = mainScreenActive || acc.isServiceEnabled
         val contextualInput = buildString {
             appendLine("Time: $nowStr | Battery: ${hw.batteryPercent}%")
+            appendLine(com.example.service.VoiceBiometricsEngine.buildLiveTurnSpeakerDirective())
             appendLine("Main Screen Share Active: $mainScreenActive | Accessibility Screen Reader: ${acc.isServiceEnabled}")
             if (matchedPlaybook != null) {
                 appendLine("LEARNED WORKFLOW PLAYBOOK MATCHED ('${matchedPlaybook.taskTitle}' in ${matchedPlaybook.targetAppOrSite}, executed ${matchedPlaybook.successCount}x): ${matchedPlaybook.steps.joinToString(" -> ")}")
@@ -3142,11 +3189,12 @@ class OmniAgentViewModel(application: Application) : AndroidViewModel(applicatio
         ).find(trimmed)
         val markdownCodeMatch = Regex("```([a-zA-Z0-9_-]*)\\s*\\n([\\s\\S]*?)```").find(trimmed)
 
+        val liveAddr = com.example.service.VoiceBiometricsEngine.state.value.recommendedBanglaAddress.ifBlank { "স্যার" }
         val cleanSpoken = stripActionTag(trimmed).ifBlank {
             if (_lockedReplyLanguage.value == "ENGLISH_ONLY") {
-                "Yes Sir, I have completed the task and saved the files in the archer folder."
+                "Yes, I have completed your request."
             } else {
-                "জি স্যার, আপনার আদেশটি সম্পন্ন করছি।"
+                "জি $liveAddr, আপনার অনুরোধটি সম্পন্ন করছি।"
             }
         }
         val lowerCmd = effectiveCommand.lowercase().trim()
@@ -3793,11 +3841,7 @@ class OmniAgentViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
 
-        val summaryHeader = if (modelUsed == "gemini-4-argon") {
-            "ARCHER AI • ARGON 4 ENGINE"
-        } else {
-            "ARCHER AI — জেমিনি ইন্টেলিজেন্স"
-        }
+        val summaryHeader = "ARCHER AI • GEMINI 3.8 BRAIN"
 
         return AgentPlanResponse(
             id = UUID.randomUUID().toString(),
@@ -3941,72 +3985,19 @@ class OmniAgentViewModel(application: Application) : AndroidViewModel(applicatio
                     )
                 )
             }
-            // Coding & Argon 4 Workspace + archer Folder Archiver
-            lower.contains("কোড") ||
-                lower.contains("কোডিং") ||
-                lower.contains("argon") ||
-                lower.contains("আরগন") ||
-                lower.contains("code") ||
-                lower.contains("coding") ||
-                lower.contains("python") ||
-                lower.contains("html") ||
-                lower.contains("script") ||
-                lower.contains("প্রোগ্রাম") -> {
-                val isHtml = lower.contains("html") || lower.contains("ওয়েবসাইট") || lower.contains("website") || lower.contains("web")
-                val fileName = if (isHtml) "index.html" else "archer_main.py"
-                val lang = if (isHtml) "html" else "python"
-                val generatedCode = if (isHtml) {
-                    """
-                    <!DOCTYPE html>
-                    <html lang="bn">
-                    <head>
-                        <meta charset="UTF-8" />
-                        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-                        <title>ARCHER AI — Argon 4 Project</title>
-                        <style>
-                            body { background: #03120B; color: #00FF88; font-family: sans-serif; padding: 2rem; text-align: center; }
-                            .card { border: 1px solid #00FF88; border-radius: 16px; padding: 24px; max-width: 540px; margin: 0 auto; background: #072316; }
-                        </style>
-                    </head>
-                    <body>
-                        <div class="card">
-                            <h1>ARCHER AI • Argon 4</h1>
-                            <p>Prompt: $effectiveCommand</p>
-                        </div>
-                    </body>
-                    </html>
-                    """.trimIndent()
-                } else {
-                    """
-                    #!/usr/bin/env python3
-                    # Generated by ARCHER AI (Argon 4 Engine)
-                    # Task: $effectiveCommand
-
-                    def run_archer_task():
-                        print("ARCHER AI Argon-4 Task Initialized")
-                        print("Prompt:", ${"\""}${effectiveCommand.replace("\"", "'")}${"\""})
-
-                    if __name__ == "__main__":
-                        run_archer_task()
-                    """.trimIndent()
-                }
-                reply = if (isEnglishLocked) {
-                    "Yes Sir, Argon 4 has written the code and saved it inside the archer folder as a single file, project folder, and ZIP archive."
-                } else {
-                    "জি স্যার, Argon 4 দিয়ে কোডিং সম্পন্ন করে মেইন স্টোরেজের 'archer' ফোল্ডারে ফাইল, প্রজেক্ট ফোল্ডার এবং জিপ (.zip) আকারে সেভ করে দিচ্ছি।"
-                }
-                steps.add(
-                    AgentStep(
-                        id = UUID.randomUUID().toString(),
-                        actionType = AgentActionType.GENERATE_CODE_PROJECT,
-                        title = "Argon 4 কোডিং ও archer ফোল্ডারে সেভ: $fileName",
-                        description = reply,
-                        query = effectiveCommand,
-                        codeFilename = fileName,
-                        codeLanguage = lang,
-                        body = generatedCode
-                    )
+            // Real Smart Routine Trigger (Offline/Local Fallback)
+            lower.contains("রুটিন") ||
+                lower.contains("ব্রিফিং") ||
+                lower.contains("ফোকাস মোড") ||
+                lower.contains("টিউন আপ") ||
+                lower.contains("routine") ||
+                lower.contains("briefing") -> {
+                val res = com.example.service.SmartRoutinesEngine.executeRoutine(
+                    context = getApplication(),
+                    routineIdOrQuery = effectiveCommand,
+                    deviceExecutor = deviceExecutor
                 )
+                reply = res.summaryBn
             }
             // Contact List + Screen-Wide Name Search & Call/Action
             lower.contains("কল") ||

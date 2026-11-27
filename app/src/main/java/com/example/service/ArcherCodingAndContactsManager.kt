@@ -456,20 +456,24 @@ class ArcherCodingAndContactsManager(private val context: Context) {
             overrideExt = null
         )
 
-        val baseArcherDir = resolveWritableArcherRootDirectory()
-        if (!baseArcherDir.exists()) baseArcherDir.mkdirs()
+        val strictDriveOnly = GoogleDriveMemorySyncService.state.value.strictDriveOnlyMode
+        val cloudTargetPath = "/AI_OS_Memory/${GoogleDriveMemorySyncService.SUBFOLDER_CODE}/$finalFileName"
 
-        // Keep 1 local copy in app/writable archer dir for fast FileProvider sharing if needed
-        val singleFile = File(baseArcherDir, finalFileName)
-        runCatching {
-            singleFile.writeText(extractedCode, Charsets.UTF_8)
+        val publicFilePath = if (strictDriveOnly) {
+            // 100% Google Drive-Only Zero Mobile Storage: NEVER write generated code files to phone disk!
+            cloudTargetPath
+        } else {
+            val baseArcherDir = resolveWritableArcherRootDirectory()
+            if (!baseArcherDir.exists()) baseArcherDir.mkdirs()
+            val singleFile = File(baseArcherDir, finalFileName)
+            runCatching {
+                singleFile.writeText(extractedCode, Charsets.UTF_8)
+            }
+            saveSingleFileToPublicDownloadArcher(
+                fileName = finalFileName,
+                codeBytes = extractedCode.toByteArray(Charsets.UTF_8)
+            )
         }
-
-        // Write ONLY ONE single file to public Download/archer/<finalFileName> with exact MIME type
-        val publicFilePath = saveSingleFileToPublicDownloadArcher(
-            fileName = finalFileName,
-            codeBytes = extractedCode.toByteArray(Charsets.UTF_8)
-        )
 
         val timeLabel = SimpleDateFormat("hh:mm a, dd MMM", Locale.getDefault()).format(Date())
         val artifact = SavedArcherArtifact(
@@ -478,9 +482,9 @@ class ArcherCodingAndContactsManager(private val context: Context) {
             primaryFileName = finalFileName,
             language = cleanLang,
             codeContent = extractedCode,
-            folderPath = "/storage/emulated/0/Download/archer",
+            folderPath = if (strictDriveOnly) "Google Drive /AI_OS_Memory/Argon4_Code" else "/storage/emulated/0/Download/archer",
             singleFilePath = publicFilePath,
-            zipFilePath = publicFilePath, // Points to the single clean file (no duplicate .zip created)
+            zipFilePath = publicFilePath,
             createdAtLabel = timeLabel
         )
 
@@ -493,20 +497,23 @@ class ArcherCodingAndContactsManager(private val context: Context) {
             currentFileName = finalFileName,
             currentLanguage = cleanLang,
             currentCode = extractedCode,
-            archerMainFolderPath = "/storage/emulated/0/Download/archer",
-            lastSaveSummary = "✔ সিঙ্গেল ফাইল সেভ ও Google Drive-এ অটো-সিঙ্ক হয়েছে: $publicFilePath",
+            archerMainFolderPath = if (strictDriveOnly) "☁️ Google Drive (Zero Mobile Storage)" else "/storage/emulated/0/Download/archer",
+            lastSaveSummary = if (strictDriveOnly) {
+                "☁️ '$finalFileName' সরাসরি Google Drive-এ সেভ হচ্ছে (0 B মোবাইল স্টোরেজ)"
+            } else {
+                "✔ সিঙ্গেল ফাইল সেভ ও Google Drive-এ অটো-সিঙ্ক হয়েছে: $publicFilePath"
+            },
             savedArtifacts = updatedList.take(15)
         )
 
-        // Zero-Click Auto-Sync: Immediately upload/update the single file in Google Drive (/AI_OS_Memory/Argon4_Code)
+        // Direct RAM-to-Drive upload into /AI_OS_Memory/Argon4_Code
         managerScope.launch {
-            GoogleDriveMemorySyncService.backupGeneratedFileToDrive(
+            GoogleDriveMemorySyncService.writeCloudTextFile(
                 context = appContext,
+                subFolderName = GoogleDriveMemorySyncService.SUBFOLDER_CODE,
                 fileName = finalFileName,
-                mimeType = mimeTypeForFileName(finalFileName),
-                contentBytes = extractedCode.toByteArray(Charsets.UTF_8),
-                summaryDescription = "Argon 4 Code Project: ${artifact.projectTitle}",
-                targetSubFolder = GoogleDriveMemorySyncService.SUBFOLDER_CODE
+                content = extractedCode,
+                description = "Argon 4 Code Project: ${artifact.projectTitle}"
             )
         }
 

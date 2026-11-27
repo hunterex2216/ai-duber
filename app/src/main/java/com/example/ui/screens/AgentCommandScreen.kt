@@ -96,6 +96,8 @@ import com.example.model.AgentStep
 import com.example.model.JarvisNodeModal
 import com.example.model.MusicMood
 import com.example.model.WakeWordPhase
+import androidx.activity.compose.BackHandler
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Code
 import com.example.service.AccessibilityEngineState
 import com.example.service.CodingWorkspaceState
@@ -118,10 +120,13 @@ import com.example.ui.components.MultimodalLiveApiHubSheet
 import com.example.ui.components.LiveCompactBar
 import com.example.ui.components.SettingsAndPermissionsSheet
 import com.example.ui.components.SoulAndMusicWakeSheet
+import com.example.ui.components.AgentTerminalModal
+import com.example.ui.components.AutonomousBrainCompactBar
 import com.example.ui.components.UpgradedVoiceBiometricsHudBar
 import com.example.ui.components.VoiceBiometricsDetailSheet
 import com.example.ui.theme.PulseRose
 import com.example.viewmodel.AgentUiState
+import kotlinx.coroutines.launch
 
 @Composable
 fun AgentCommandScreen(
@@ -216,7 +221,8 @@ fun AgentCommandScreen(
     onSaveCustomPersonality: (String) -> Unit = {},
     onToggleProactiveAlerts: (Boolean) -> Unit = {},
     onStartProactiveWatch: (String, Int, String) -> Unit = { _, _, _ -> },
-    onCancelProactiveWatch: (String) -> Unit = {}
+    onCancelProactiveWatch: (String) -> Unit = {},
+    onRunSmartRoutine: (String) -> Unit = {}
 ) {
     var showAllHeadlines by rememberSaveable { mutableStateOf(false) }
     var typedCommand by rememberSaveable { mutableStateOf("") }
@@ -224,6 +230,10 @@ fun AgentCommandScreen(
     var showQuickGeminiKeyDialog by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
+
+    BackHandler(enabled = activeModal != JarvisNodeModal.NONE) {
+        onOpenModal(JarvisNodeModal.NONE)
+    }
 
     var hasContactsAndCallPerm by rememberSaveable {
         mutableStateOf(
@@ -417,17 +427,17 @@ fun AgentCommandScreen(
                             .testTag("hud_btn_share_screen")
                     )
                     ArcherBeveledTopButton(
-                        label = "ARGON 4 STUDIO",
-                        icon = Icons.Default.Code,
+                        label = "SMART ROUTINES",
+                        icon = Icons.Default.AutoAwesome,
                         hasDoubleFrame = true,
-                        onClick = { onOpenModal(JarvisNodeModal.CODING_AND_ARGON) },
+                        onClick = { onOpenModal(JarvisNodeModal.SOUL_AND_WAKE) },
                         modifier = Modifier
                             .weight(1f)
-                            .testTag("hud_btn_argon_coding")
+                            .testTag("hud_btn_smart_routines")
                     )
                 }
 
-                // 2B. Slim live bar (replaces the old text-heavy HUD)
+                // 2B. Slim live bar (exact GitHub emerald-cyan glassmorphic strip)
                 LiveCompactBar(
                     liveState = multimodalLiveState,
                     onToggleLive = requestOrToggleMultimodalLive,
@@ -441,9 +451,45 @@ fun AgentCommandScreen(
                     onSpeakStatus = onSpeakText
                 )
 
-                // 2C. 5TB Google Drive ('AI_OS_Memory') Quick Connect, Live Cloud Brain & Custom API / Script Slot
+                // 2B-3. Boss-Gated Autonomous Agent Brain v5.0 & Built-in Agent Terminal Bar
+                val autonomousBrainState by com.example.service.AutonomousAgentBrain.state.collectAsState()
+                var showAgentTerminalModal by remember { mutableStateOf(false) }
+                val uiScope = androidx.compose.runtime.rememberCoroutineScope()
+
+                androidx.compose.runtime.LaunchedEffect(autonomousBrainState.isTerminalOverlayRequested) {
+                    if (autonomousBrainState.isTerminalOverlayRequested) {
+                        showAgentTerminalModal = true
+                        com.example.service.AutonomousAgentBrain.consumeTerminalOverlayRequest()
+                    }
+                }
+
+                AutonomousBrainCompactBar(
+                    onOpenTerminal = { showAgentTerminalModal = true },
+                    onQuickPurgeLocal = {
+                        uiScope.launch {
+                            val report = com.example.service.GoogleDriveMemorySyncService.purgeAllLocalMobileDataStrictly(
+                                context = context,
+                                syncBeforePurge = true
+                            )
+                            onSpeakText(report)
+                        }
+                    }
+                )
+
+                if (showAgentTerminalModal) {
+                    AgentTerminalModal(
+                        geminiApiKey = geminiApiKey,
+                        onSpeakStatus = onSpeakText,
+                        onDismiss = { showAgentTerminalModal = false }
+                    )
+                }
+
+                // 2C. Real Google Drive Cloud Brain ('/AI_OS_Memory') Quick Connect & 100% Drive-Only Sync
                 val driveSyncState by com.example.service.GoogleDriveMemorySyncService.state.collectAsState()
                 var showDriveApiSetupDialog by remember { mutableStateOf(false) }
+                val localFootprintLabel = com.example.service.GoogleDriveMemorySyncService.formatHumanBytes(
+                    driveSyncState.localMobileFootprintBytes
+                )
 
                 Row(
                     modifier = Modifier
@@ -462,20 +508,20 @@ fun AgentCommandScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = if (driveSyncState.isConnected) {
-                                "☁️ 5TB Drive Brain: ${driveSyncState.linkedEmail} (/${driveSyncState.driveFolderName})"
+                                "☁️ 100% Drive-Only: ${driveSyncState.linkedEmail} • Local: $localFootprintLabel"
                             } else {
-                                "☁️ 5TB Google Drive (/AI_OS_Memory) • কানেক্ট করুন বা API বসান"
+                                "☁️ Google Drive-Only Brain (/AI_OS_Memory) • কানেক্ট করুন"
                             },
                             color = if (driveSyncState.isConnected) MatrixGreen else CyberCyan,
-                            fontSize = 10.8.sp,
+                            fontSize = 10.6.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
                             text = if (driveSyncState.isConnected && !driveSyncState.needsReconnect) {
-                                "অটো-সিঙ্ক ও লাইভ ব্রেইন সচল: মেমোরি ${driveSyncState.backedUpMemoriesCount} • চ্যাট ${driveSyncState.backedUpConversationsCount} • কোড ${driveSyncState.backedUpScreenshotsAndFilesCount} • ZIP ${driveSyncState.backedUpZipPackagesCount}" +
-                                    (if (driveSyncState.pendingUploadsCount > 0) " • ⏳ অপেক্ষমাণ ${driveSyncState.pendingUploadsCount}" else "")
+                                "সব ডাটা ড্রাইভে: মেমোরি ${driveSyncState.backedUpMemoriesCount} • চ্যাট ${driveSyncState.backedUpConversationsCount} • ফাইল ${driveSyncState.backedUpScreenshotsAndFilesCount}" +
+                                    (if (driveSyncState.pendingUploadsCount > 0) " • ⏳ অপেক্ষমাণ ${driveSyncState.pendingUploadsCount}" else " • 0 B মোবাইল")
                             } else if (driveSyncState.lastErrorBn.isNotBlank()) {
                                 "❌ " + driveSyncState.lastErrorBn
                             } else {
@@ -782,7 +828,8 @@ fun AgentCommandScreen(
                     onSaveCustomPersonality = onSaveCustomPersonality,
                     onToggleProactiveAlerts = onToggleProactiveAlerts,
                     onStartProactiveWatch = onStartProactiveWatch,
-                    onCancelProactiveWatch = onCancelProactiveWatch
+                    onCancelProactiveWatch = onCancelProactiveWatch,
+                    onRunSmartRoutine = onRunSmartRoutine
                 )
             }
 
@@ -827,47 +874,13 @@ fun AgentCommandScreen(
                             )
                         )
                     },
-                    onOpenCodingWorkspace = {
-                        onOpenModal(JarvisNodeModal.CODING_AND_ARGON)
-                    },
                     onOpenAccessibilitySettings = onOpenAccessibilitySettings,
                     onOpenNotificationSettings = onOpenNotificationListenerSettings,
                     onToggleFlashlight = onToggleFlashlight,
                     onVolumeChange = onVolumeChange,
                     onOpenSystemSetting = onOpenSystemSetting,
                     onTestScreenMacro = onTestScreenMacro,
-                    onClose = { onOpenModal(JarvisNodeModal.NONE) }
-                )
-            }
-
-            JarvisNodeModal.CODING_AND_ARGON -> {
-                CodingAndArgonWorkspaceSheet(
-                    workspaceState = codingWorkspaceState,
-                    onSelectModel = onSelectAiModel,
-                    onToggleAutoRouting = onToggleAutoModelRouting,
-                    onGenerateCodeWithAi = { prompt ->
-                        onSendCommand(prompt)
-                    },
-                    onSaveManualCodeToArcher = onSaveManualCodeToArcher,
-                    onShareArtifact = onShareArcherArtifact,
-                    onClose = { onOpenModal(JarvisNodeModal.NONE) }
-                )
-            }
-
-            JarvisNodeModal.LIVE_CAMERA_VISION -> {
-                LiveCameraAndScreenVisionSheet(
-                    isFrontCamera = isFrontCameraSelected,
-                    visibleScreenText = accessibilityState.visibleScreenText,
-                    onFlipCamera = onToggleCameraFacing,
-                    onLaunchSystemCamera = onLaunchSystemCamera,
-                    onAnalyzeScreenWithAi = {
-                        onAnalyzeScreenWithAi()
-                        onOpenModal(JarvisNodeModal.NONE)
-                    },
-                    onSendVisionPrompt = { prompt ->
-                        onSendCommand(prompt)
-                        onOpenModal(JarvisNodeModal.NONE)
-                    },
+                    onSpeakStatus = onSpeakText,
                     onClose = { onOpenModal(JarvisNodeModal.NONE) }
                 )
             }
@@ -885,6 +898,8 @@ fun AgentCommandScreen(
                 )
             }
 
+            JarvisNodeModal.CODING_AND_ARGON,
+            JarvisNodeModal.LIVE_CAMERA_VISION,
             JarvisNodeModal.NONE -> Unit
         }
 
@@ -1943,9 +1958,7 @@ private fun LockScreenCubeWakeOverlay(
 private fun VoiceBiometricsHudPillBar(
     onSpeakStatus: (String) -> Unit
 ) {
-    val context = LocalContext.current
-    val bioState by com.example.service.VoiceBiometricsEngine.state.collectAsState()
-    var showBossCalibrationDialog by remember { mutableStateOf(false) }
+    var showVoiceMatchModal by remember { mutableStateOf(false) }
     var showDetailSheet by remember { mutableStateOf(false) }
     var detailSheetInitialTab by remember { mutableStateOf(0) }
 
@@ -1955,7 +1968,7 @@ private fun VoiceBiometricsHudPillBar(
             showDetailSheet = true
         },
         onQuickBossEnroll = {
-            showBossCalibrationDialog = true
+            showVoiceMatchModal = true
         },
         onQuickGuestEnroll = {
             detailSheetInitialTab = 1
@@ -1971,149 +1984,17 @@ private fun VoiceBiometricsHudPillBar(
         )
     }
 
-    if (showBossCalibrationDialog) {
-        AlertDialog(
-            onDismissRequest = { showBossCalibrationDialog = false },
-            containerColor = Color(0xFF0F172A),
-            title = {
-                Text(
-                    text = "🎙️ স্যার/বসের মেইন ভয়েস লক ও ৩-বাক্য ক্যালিব্রেশন",
-                    color = MatrixGreen,
-                    fontSize = 14.5.sp,
-                    fontWeight = FontWeight.ExtraBold
-                )
+    if (showVoiceMatchModal) {
+        com.example.ui.components.GeminiVoiceMatchModal(
+            speakerName = "বস",
+            isOwnerBoss = true,
+            onCompletedSummary = { msg ->
+                onSpeakStatus(msg)
             },
-            text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "নিচের বাটনে ট্যাপ করে এই ৩টি বাক্য স্বাভাবিক গলায় বলুন। সিস্টেম আপনার মেইন কণ্ঠস্বর, পিচ (${bioState.currentPitchHz}Hz), মুড ও লiveness প্রোফাইল Google Drive-এ লক করে রাখবে:",
-                        color = Color(0xFFCBD5E1),
-                        fontSize = 11.2.sp,
-                        lineHeight = 15.sp
-                    )
-
-                    com.example.service.VoiceBiometricsEngine.BOSS_CALIBRATION_SENTENCES.forEachIndexed { idx, sentence ->
-                        val isCurrentStep = bioState.isEnrolling && bioState.enrollmentStepIndex == idx
-                        Surface(
-                            color = if (isCurrentStep) Color(0xFF1E3A2F) else Color(0xFF1E293B),
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(
-                                width = if (isCurrentStep) 1.5.dp else 1.dp,
-                                color = if (isCurrentStep) MatrixGreen else Color(0xFF334155)
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(8.dp)) {
-                                Text(
-                                    text = "বাক্য ${idx + 1}:",
-                                    color = if (isCurrentStep) MatrixGreen else CyberCyan,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.ExtraBold
-                                )
-                                Text(
-                                    text = "\"$sentence\"",
-                                    color = Color.White,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                    }
-
-                    Text(
-                        text = "🔑 ক্যালিব্রেশন ওয়ার্ডসমূহ: ${com.example.service.VoiceBiometricsEngine.BOSS_CALIBRATION_KEYWORDS.joinToString(" • ")}",
-                        color = CyberCyan,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-
-                    if (bioState.isEnrolling) {
-                        Surface(
-                            color = Color(0xFF1E293B),
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, Color(0xFFFBBF24)),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Text(
-                                    text = "🎙️ কণ্ঠের সিগন্যাল শোনা হচ্ছে: ${bioState.enrollmentProgressPercent}% (পিচ: ${bioState.currentPitchHz}Hz)",
-                                    color = Color(0xFFFBBF24),
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(8.dp)
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .background(Color(0xFF0F172A))
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth(bioState.liveVoiceRmsLevel.coerceIn(0.08f, 1f))
-                                            .height(8.dp)
-                                            .background(MatrixGreen)
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    TextButton(
-                        onClick = {
-                            showBossCalibrationDialog = false
-                            detailSheetInitialTab = 0
-                            showDetailSheet = true
-                        }
-                    ) {
-                        Text(
-                            text = "🎛️ সম্পূর্ণ বায়োমেট্রিক্স প্যানেল, নয়েজ ক্যালিব্রেট ও রোল দেখুন →",
-                            color = CyberCyan,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        com.example.service.VoiceBiometricsEngine.startFiveSecondVoiceEnrollment(
-                            context = context,
-                            speakerName = "বস",
-                            isOwnerBoss = true,
-                            onComplete = { msg ->
-                                onSpeakStatus(msg)
-                            }
-                        )
-                    },
-                    enabled = !bioState.isEnrolling,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MatrixGreen,
-                        contentColor = Color.Black
-                    ),
-                    modifier = Modifier.testTag("start_boss_guided_calibration_button")
-                ) {
-                    Text(
-                        text = if (bioState.isEnrolling) "⏳ কণ্ঠ শোনা হচ্ছে (${bioState.enrollmentProgressPercent}%)..." else "🎙️ এখন আমার কণ্ঠ চিনে নাও (Start)",
-                        fontWeight = FontWeight.ExtraBold,
-                        fontSize = 11.5.sp
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showBossCalibrationDialog = false }) {
-                    Text("বন্ধ করুন", color = Color(0xFF94A3B8))
-                }
-            }
+            onDismiss = { showVoiceMatchModal = false }
         )
     }
 }
+
 
 

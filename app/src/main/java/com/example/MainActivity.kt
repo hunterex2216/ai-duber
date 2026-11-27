@@ -413,17 +413,13 @@ fun OmniAgentApp(
             onAnalyzeScreenWithAi = {
                 viewModel.analyzeCurrentScreenAndSpeak()
             },
+            onRunSmartRoutine = { routineId ->
+                viewModel.runOfficialSmartRoutine(routineId)
+            },
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
         )
-            com.example.ui.components.LiveCodingOverlay()
-            com.example.ui.components.DedicatedImageStudioOverlay(
-                apiKey = geminiApiKey,
-                onStatusSpoken = { msg: String ->
-                    viewModel.speakTextAloud(msg)
-                }
-            )
         }
     }
 }

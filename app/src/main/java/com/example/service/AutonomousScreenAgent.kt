@@ -65,10 +65,9 @@ object AutonomousScreenAgent {
     )
 
     private val FAST_VISION_MODELS = listOf(
-        "models/gemini-2.5-flash",
-        "models/gemini-2.5-pro",
-        "models/gemini-3-flash-preview",
-        "models/gemini-3.1-pro-preview"
+        "models/gemini-3.8-flash",
+        "models/gemini-3.5-flash-lite",
+        "models/gemini-4-argon"
     )
 
     private val DEICTIC_TERMS = setOf(
@@ -1385,7 +1384,7 @@ object AutonomousScreenAgent {
         }
         val resolved = GeminiModelResolver.cached?.brain.orEmpty()
         val ordered = (resolved.filter { it.contains("flash", ignoreCase = true) } +
-            listOf("models/gemini-2.5-flash") +
+            listOf("models/gemini-3.8-flash", "models/gemini-3.5-flash-lite") +
             resolved).distinct()
         val parts = JSONArray().put(JSONObject().put("text", discoveryPrompt))
         if (bitmap != null && !bitmap.isRecycled) {
@@ -1579,13 +1578,18 @@ object AutonomousScreenAgent {
 
     private fun callVisionAgentBrain(apiKey: String, prompt: String, bitmap: Bitmap?): String? {
         val resolved = GeminiModelResolver.cached?.brain.orEmpty()
-        // Prioritize fast, confirmed Flash models first to eliminate 404 roundtrip delays
+        // Prioritize latest Gemini 3.8 Flash & resolved fast models
         val ordered = (
-            listOf("models/gemini-2.5-flash") +
-                resolved.filter { it.contains("flash", ignoreCase = true) } +
+            resolved.filter { it.contains("flash", ignoreCase = true) } +
                 FAST_VISION_MODELS +
                 resolved
             ).distinct()
+        AgentTaskProgressBus.update(
+            phase = MultiStepPhase.OBSERVING,
+            taskTitle = "অটোনোমাস স্ক্রিন ব্রেইন সক্রিয়",
+            stepLabel = "লাইভ স্ক্রিন ও UI বিশ্লেষণ হচ্ছে...",
+            model = ordered.firstOrNull() ?: "gemini-3.8-flash"
+        )
 
         val parts = JSONArray().put(JSONObject().put("text", prompt))
         if (bitmap != null && !bitmap.isRecycled) {

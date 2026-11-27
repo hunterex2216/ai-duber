@@ -154,7 +154,7 @@ fun AbilityPermissionSwitchesCard(
                     border = BorderStroke(1.dp, OfficialSkyBlue.copy(alpha = 0.55f))
                 ) {
                     Text(
-                        text = "7 ABILITIES",
+                        text = "6 CORE ABILITIES",
                         color = OfficialSkyBlue,
                         fontSize = 9.5.sp,
                         fontWeight = FontWeight.ExtraBold,
@@ -210,28 +210,6 @@ fun AbilityPermissionSwitchesCard(
                             )
                         },
                         testTag = "switch_background_web_search"
-                    )
-
-                    AbilityRowDivider()
-
-                    // 3. Make images with Gemini (Nano Banana 2.5 Flash Image)
-                    AbilitySwitchRowItem(
-                        icon = Icons.Default.Brush,
-                        iconBadgeBg = OfficialSkyBlue,
-                        title = "ছবি তৈরি ও এডিট (Nano Banana 8K)",
-                        subtitle = if (abilityState.makeImagesWithGemini) {
-                            "সক্রিয় — ভয়েস বা টেক্সটে বললেই ডেডিকেটেড ইমেজ স্টুডিওতে ছবি তৈরি করবে"
-                        } else {
-                            "বন্ধ — ছবি তৈরি অফ আছে"
-                        },
-                        checked = abilityState.makeImagesWithGemini,
-                        onCheckedChange = { enabled ->
-                            AgentAbilitySwitchesBus.setMakeImagesWithGemini(context, enabled)
-                            onResultAnnouncement(
-                                if (enabled) "Make images with Gemini ON" else "Make images with Gemini OFF"
-                            )
-                        },
-                        testTag = "switch_make_images_gemini"
                     )
 
                     AbilityRowDivider()
@@ -365,64 +343,14 @@ fun ArcherAiStudioFeaturesCard(
             .testTag("archer_ai_studio_features_card"),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // 3 Clean Official Studio Launch Buttons: Image Studio | Coding Studio | Maps Search
+        // Real Live Web & Maps Search Quick Launcher (Zero Demo/Argon/Image Studio clutter)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             PremiumActionButton(
-                text = "🎨 ছবি তৈরি স্টুডিও",
-                primaryColor = OfficialSkyBlue,
-                onClick = {
-                    AgentAbilitySwitchesBus.openDedicatedImageStudioPage(imagePromptDraft)
-                },
-                modifier = Modifier.weight(1f)
-            )
-
-            PremiumActionButton(
-                text = "💻 কোডিং স্টুডিও",
-                primaryColor = OfficialEmerald,
-                onClick = {
-                    if (CodingSessionBus.session.value == null) {
-                        CodingSessionBus.start(
-                            CodingSession(
-                                id = "code_${System.currentTimeMillis()}",
-                                title = "Archer AI Coding Studio",
-                                fileName = "index.html",
-                                language = "HTML/JS",
-                                code = """<!DOCTYPE html>
-<html lang="bn">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ARCHER AI — Coding Studio</title>
-  <style>
-    body { background: #0B0F19; color: #F8FAFC; font-family: system-ui, sans-serif; text-align: center; padding: 32px; margin: 0; }
-    .card { border: 1px solid #334155; border-radius: 16px; padding: 24px; max-width: 460px; margin: 0 auto; background: #1E293B; }
-    h1 { color: #38BDF8; font-size: 20px; }
-    button { background: #38BDF8; color: #0B0F19; border: none; padding: 10px 20px; border-radius: 8px; font-weight: bold; cursor: pointer; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <h1>ARCHER AI • MINI AI IDE</h1>
-    <p>কোড এডিটর এবং লাইভ ওয়েবভিউ প্রিভিউ প্রস্তুত।</p>
-    <button onclick="this.textContent='✔ প্রিভিউ সচল!'">Run Preview</button>
-  </div>
-</body>
-</html>""",
-                                activeTab = "EDITOR",
-                                statusMessageBn = "ভয়েস বা টেক্সট দিয়ে যেকোনো ওয়েব অ্যাপ বা কোড তৈরি ও লাইভ প্রিভিউ করুন।"
-                            )
-                        )
-                    }
-                },
-                modifier = Modifier.weight(1f)
-            )
-
-            PremiumActionButton(
-                text = if (activeQuickTool == "MAPS") "📍 ম্যাপস ✕" else "📍 ম্যাপস সার্চ",
+                text = if (activeQuickTool == "MAPS") "📍 ম্যাপস ও ওয়েব সার্চ ✕" else "📍 লাইভ ম্যাপস ও ওয়েব সার্চ",
                 primaryColor = OfficialSkyBlue,
                 isOutlined = activeQuickTool != "MAPS",
                 onClick = {

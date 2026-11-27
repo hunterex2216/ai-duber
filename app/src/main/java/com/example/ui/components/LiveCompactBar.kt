@@ -68,7 +68,7 @@ fun LiveCompactBar(
         else -> amber
     }
     val statusText = when {
-        !live -> "GEMINI LIVE • কথা বলতে চাপুন"
+        !live -> "GEMINI 3.8 LIVE • কথা বলতে চাপুন"
         !connected -> liveState.statusMessageBn.take(70).ifBlank { "সংযোগ হচ্ছে…" }
         liveState.isAgentSpeakingLive -> "বলছে… (মাঝে বললেই থেমে যাবে)"
         else -> "শুনছি… (কাজের কথা বলুন)"

@@ -9,7 +9,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,6 +29,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.GraphicEq
@@ -83,18 +84,22 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.service.DetectedSpeakerGender
 import com.example.service.SpeakerRole
 import com.example.service.VoiceBiometricsEngine
 import com.example.service.VoiceBiometricsState
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.EmeraldSuccess
-import com.example.ui.theme.NeuralViolet
 import com.example.ui.theme.ObsidianBackground
 import com.example.ui.theme.ObsidianCard
 import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.ObsidianSurfaceVariant
 import com.example.ui.theme.PulseRose
+
+private val FemaleAccentPink = Color(0xFFF472B6)
+private val BioDividerDark = Color(0xFF163222)
+private val BioMutedSlate = Color(0xFF8FA89B)
 
 @Composable
 fun AnimatedVoiceWaveformCanvas(
@@ -195,8 +200,9 @@ fun UpgradedVoiceBiometricsHudBar(
             bioState.isSuspectedSpoof -> PulseRose
             bioState.isEnrolling || bioState.isNoiseCalibrating -> AmberWarning
             bioState.isOwnerBossVerified && bioState.hasOwnerBossProfile -> EmeraldSuccess
-            bioState.isKnownEnrolledSpeaker -> ElectricCyan
-            else -> NeuralViolet
+            bioState.detectedGender == DetectedSpeakerGender.FEMALE -> FemaleAccentPink
+            bioState.detectedGender == DetectedSpeakerGender.CHILD -> AmberWarning
+            else -> ElectricCyan
         },
         label = "hudAccentColor"
     )
@@ -241,19 +247,23 @@ fun UpgradedVoiceBiometricsHudBar(
                 )
             }
 
-            // Center: Identity + Role + Mood + Acoustic Metrics
+            // Center: Identity + Gender/Address Pill + Acoustic Telemetry
             Column(modifier = Modifier.weight(1f)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
+                    val speakerTitle = when {
+                        bioState.isSuspectedSpoof -> "🚫 রেকর্ডেড/স্পিকার ব্লকড!"
+                        bioState.isEnrolling -> "🎙️ ডিপ স্ক্যান (${bioState.enrollmentStepIndex + 1}/${bioState.enrollmentTotalSteps})"
+                        bioState.isNoiseCalibrating -> "🎛️ নয়েজ ক্যালিব্রেট হচ্ছে..."
+                        bioState.isOwnerBossVerified && bioState.hasOwnerBossProfile -> "👑 ${bioState.activeSpeakerName}"
+                        bioState.detectedGender == DetectedSpeakerGender.FEMALE -> "👩 ${bioState.activeSpeakerName}"
+                        bioState.detectedGender == DetectedSpeakerGender.CHILD -> "🧒 ${bioState.activeSpeakerName}"
+                        else -> "👨 ${bioState.activeSpeakerName}"
+                    }
                     Text(
-                        text = when {
-                            bioState.isSuspectedSpoof -> "⚠️ রেকর্ডেড অডিও সতর্কতা!"
-                            bioState.isEnrolling -> "🎙️ ভয়েস স্ক্যান (${bioState.enrollmentStepIndex + 1}/৩)"
-                            bioState.isNoiseCalibrating -> "🎛️ নয়েজ ক্যালিব্রেট হচ্ছে..."
-                            else -> "🎙️ ${bioState.activeSpeakerName}"
-                        },
+                        text = speakerTitle,
                         color = accentColor,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.ExtraBold,
@@ -266,22 +276,10 @@ fun UpgradedVoiceBiometricsHudBar(
                         shape = RoundedCornerShape(6.dp)
                     ) {
                         Text(
-                            text = bioState.activeSpeakerRole.labelEn,
+                            text = if (bioState.isSuspectedSpoof) "SPOOF" else "সম্বোধন: ${bioState.recommendedBanglaAddress}",
                             color = accentColor,
-                            fontSize = 9.sp,
+                            fontSize = 8.8.sp,
                             fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-                        )
-                    }
-                    Surface(
-                        color = ObsidianSurfaceVariant,
-                        shape = RoundedCornerShape(6.dp)
-                    ) {
-                        Text(
-                            text = "${bioState.detectedMood.emoji} ${bioState.detectedMood.labelEn}",
-                            color = Color(0xFFE2E8F0),
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
                         )
                     }
@@ -292,20 +290,23 @@ fun UpgradedVoiceBiometricsHudBar(
                 Text(
                     text = buildString {
                         append(bioState.detectedGender.labelBn)
+                        if (bioState.genderConfidencePercent > 0) append(" ${bioState.genderConfidencePercent}%")
                         if (bioState.currentPitchHz > 0) append(" • ${bioState.currentPitchHz}Hz")
-                        append(" • SNR ${bioState.snrDb}dB")
-                        append(" • Liveness ${bioState.antiSpoofLivenessScore}%")
+                        append(" • Live ${bioState.antiSpoofLivenessScore}%")
+                        if (bioState.isAutoLearningEnabled && bioState.bossAutoLearnCount > 0) {
+                            append(" • ⚡${bioState.bossAutoLearnCount}x")
+                        }
                     },
-                    color = Color(0xFF94A3B8),
-                    fontSize = 9.6.sp,
+                    color = BioMutedSlate,
+                    fontSize = 9.5.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
 
-            // Right: Confidence Ring + Shield Icon
+            // Right: Confidence Ring
             SpeakerConfidenceRing(
-                percent = bioState.similarityScorePercent,
+                percent = if (bioState.isSuspectedSpoof) bioState.antiSpoofLivenessScore else bioState.similarityScorePercent,
                 accentColor = accentColor,
                 ringSize = 36.dp
             )
@@ -322,7 +323,7 @@ fun UpgradedVoiceBiometricsHudBar(
             Button(
                 onClick = onQuickBossEnroll,
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (bioState.hasOwnerBossProfile) EmeraldSuccess.copy(alpha = 0.9f) else ElectricCyan,
+                    containerColor = if (bioState.hasOwnerBossProfile) EmeraldSuccess.copy(alpha = 0.92f) else ElectricCyan,
                     contentColor = Color.Black
                 ),
                 contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
@@ -332,17 +333,17 @@ fun UpgradedVoiceBiometricsHudBar(
             ) {
                 Icon(
                     imageVector = if (bioState.hasOwnerBossProfile) Icons.Default.VerifiedUser else Icons.Default.Lock,
-                    contentDescription = "বসের ভয়েস লক",
+                    contentDescription = "মালিকের ৫-ধাপ ভয়েস লক",
                     modifier = Modifier.size(13.dp)
                 )
                 Spacer(modifier = Modifier.width(4.dp))
                 Text(
                     text = if (bioState.isEnrolling && bioState.enrollmentIsOwnerBoss) {
-                        "ধাপ ${bioState.enrollmentStepIndex + 1}/৩ (${bioState.enrollmentProgressPercent}%)"
+                        "ধাপ ${bioState.enrollmentStepIndex + 1}/${bioState.enrollmentTotalSteps} (${bioState.enrollmentProgressPercent}%)"
                     } else if (bioState.hasOwnerBossProfile) {
-                        "বসের লক ✓"
+                        "মালিক লকড ✓"
                     } else {
-                        "বসের ভয়েস লক"
+                        "৫-ধাপ ভয়েস লক"
                     },
                     fontSize = 10.sp,
                     fontWeight = FontWeight.ExtraBold
@@ -351,7 +352,7 @@ fun UpgradedVoiceBiometricsHudBar(
 
             OutlinedButton(
                 onClick = onQuickGuestEnroll,
-                border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.6f)),
+                border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.65f)),
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                 modifier = Modifier
                     .height(32.dp)
@@ -376,7 +377,7 @@ fun UpgradedVoiceBiometricsHudBar(
 
             OutlinedButton(
                 onClick = { onOpenDetailSheet(0) },
-                border = BorderStroke(1.dp, NeuralViolet.copy(alpha = 0.7f)),
+                border = BorderStroke(1.dp, EmeraldSuccess.copy(alpha = 0.65f)),
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                 modifier = Modifier
                     .height(32.dp)
@@ -385,13 +386,13 @@ fun UpgradedVoiceBiometricsHudBar(
                 Icon(
                     imageVector = Icons.Default.Tune,
                     contentDescription = "বিস্তারিত বায়োমেট্রিক্স প্যানেল খুলুন",
-                    tint = Color(0xFFD8B4FE),
+                    tint = EmeraldSuccess,
                     modifier = Modifier.size(13.dp)
                 )
                 Spacer(modifier = Modifier.width(4.dp))
                 Text(
                     text = "প্যানেল",
-                    color = Color(0xFFD8B4FE),
+                    color = EmeraldSuccess,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold
                 )
@@ -401,14 +402,16 @@ fun UpgradedVoiceBiometricsHudBar(
         if (bioState.isEnrolling && bioState.currentCalibrationSentenceBn.isNotBlank()) {
             Spacer(modifier = Modifier.height(6.dp))
             Surface(
-                color = Color(0xFF1F2937),
+                color = ObsidianBackground,
                 shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.6f)),
-                modifier = Modifier.fillMaxWidth()
+                border = BorderStroke(1.dp, EmeraldSuccess.copy(alpha = 0.7f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onQuickBossEnroll() }
             ) {
                 Text(
-                    text = "🗣️ এখন বলুন (ধাপ ${bioState.enrollmentStepIndex + 1}/৩): \"${bioState.currentCalibrationSentenceBn}\"",
-                    color = AmberWarning,
+                    text = "🎙️ ভয়েস ম্যাচ (ধাপ ${bioState.enrollmentStepIndex + 1}/${bioState.enrollmentTotalSteps} • ${bioState.matchedWordCount}/${bioState.currentStepWords.size.coerceAtLeast(1)} শব্দ): \"${bioState.currentCalibrationSentenceBn}\"",
+                    color = Color.White,
                     fontSize = 10.4.sp,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
@@ -445,6 +448,7 @@ fun VoiceBiometricsDetailSheet(
     val bioState by VoiceBiometricsEngine.state.collectAsState()
     var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var activeVoiceMatchTarget by remember { mutableStateOf<Triple<String, Boolean, DetectedSpeakerGender?>?>(null) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -476,27 +480,27 @@ fun VoiceBiometricsDetailSheet(
                         modifier = Modifier
                             .size(36.dp)
                             .clip(CircleShape)
-                            .background(ElectricCyan.copy(alpha = 0.14f)),
+                            .background(EmeraldSuccess.copy(alpha = 0.16f)),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.Default.GraphicEq,
-                            contentDescription = "ভয়েস বায়োমেট্রিক্স",
-                            tint = ElectricCyan,
+                            contentDescription = "ডিপ ভয়েস বায়োমেট্রিক্স",
+                            tint = EmeraldSuccess,
                             modifier = Modifier.size(20.dp)
                         )
                     }
                     Column {
                         Text(
-                            text = "অ্যাডভান্সড ভয়েস বায়োমেট্রিক্স",
+                            text = "ডিপ ভয়েস বায়োমেট্রিক্স v2.0",
                             color = Color.White,
                             fontSize = 15.5.sp,
                             fontWeight = FontWeight.ExtraBold
                         )
                         Text(
-                            text = "লাইভ অ্যাকোস্টিক, অ্যান্টি-স্পুফ ও রোল সিকিউরিটি",
-                            color = Color(0xFF94A3B8),
-                            fontSize = 10.5.sp
+                            text = "Gemini ভয়েস ম্যাচ • ছেলে / মেয়ে / শিশু • অ্যান্টি-স্পুফ",
+                            color = BioMutedSlate,
+                            fontSize = 10.2.sp
                         )
                     }
                 }
@@ -517,7 +521,7 @@ fun VoiceBiometricsDetailSheet(
             Spacer(modifier = Modifier.height(8.dp))
 
             // Segmented Tab Switcher
-            val tabs = listOf("লাইভ মিটার", "বক্তা ও রোল", "সিকিউরিটি লগ")
+            val tabs = listOf("লাইভ ইঞ্জিন", "বক্তা ও রোল", "অ্যান্টি-স্পুফ ও লগ")
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -529,9 +533,9 @@ fun VoiceBiometricsDetailSheet(
                 tabs.forEachIndexed { idx, label ->
                     val isSelected = selectedTab == idx
                     Surface(
-                        color = if (isSelected) ElectricCyan.copy(alpha = 0.2f) else Color.Transparent,
+                        color = if (isSelected) EmeraldSuccess.copy(alpha = 0.2f) else Color.Transparent,
                         shape = RoundedCornerShape(9.dp),
-                        border = if (isSelected) BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.6f)) else null,
+                        border = if (isSelected) BorderStroke(1.dp, EmeraldSuccess.copy(alpha = 0.65f)) else null,
                         modifier = Modifier
                             .weight(1f)
                             .height(40.dp)
@@ -541,8 +545,8 @@ fun VoiceBiometricsDetailSheet(
                         Box(contentAlignment = Alignment.Center) {
                             Text(
                                 text = label,
-                                color = if (isSelected) ElectricCyan else Color(0xFF94A3B8),
-                                fontSize = 11.5.sp,
+                                color = if (isSelected) EmeraldSuccess else BioMutedSlate,
+                                fontSize = 11.2.sp,
                                 fontWeight = if (isSelected) FontWeight.ExtraBold else FontWeight.SemiBold
                             )
                         }
@@ -568,27 +572,26 @@ fun VoiceBiometricsDetailSheet(
                             }
                         },
                         onStartBossTraining = {
-                            VoiceBiometricsEngine.startFiveSecondVoiceEnrollment(
-                                context = context,
-                                speakerName = "বস",
-                                isOwnerBoss = true,
-                                onComplete = { msg -> onSpeakStatus(msg) }
-                            )
+                            activeVoiceMatchTarget = Triple("বস", true, null)
                         },
                         onCancelTraining = {
                             VoiceBiometricsEngine.cancelActiveEnrollment()
+                        },
+                        onToggleAutoLearning = { enabled ->
+                            VoiceBiometricsEngine.setAutoLearningEnabled(context, enabled)
                         }
                     )
                     1 -> SpeakersAndRolesTab(
                         bioState = bioState,
-                        onEnrollSpeaker = { name ->
+                        onEnrollSpeaker = { name, genderHint ->
                             val clean = name.trim().ifBlank { "মেহমান" }
-                            val isBoss = clean.equals("বস", ignoreCase = true) || clean.equals("Boss", ignoreCase = true)
-                            VoiceBiometricsEngine.startFiveSecondVoiceEnrollment(
-                                context = context,
-                                speakerName = clean,
-                                isOwnerBoss = isBoss,
-                                onComplete = { msg -> onSpeakStatus(msg) }
+                            val isBoss = clean.equals("বস", ignoreCase = true) ||
+                                clean.equals("Boss", ignoreCase = true) ||
+                                clean.equals("মালিক", ignoreCase = true)
+                            activeVoiceMatchTarget = Triple(
+                                clean,
+                                isBoss,
+                                genderHint.takeIf { it != DetectedSpeakerGender.UNKNOWN }
                             )
                         },
                         onChangeRole = { idOrName, role, chat, apps, sensitive ->
@@ -613,6 +616,9 @@ fun VoiceBiometricsDetailSheet(
                         onToggleAntiSpoofStrict = { strict ->
                             VoiceBiometricsEngine.setAntiSpoofStrictMode(context, strict)
                         },
+                        onToggleAutoLearning = { enabled ->
+                            VoiceBiometricsEngine.setAutoLearningEnabled(context, enabled)
+                        },
                         onClearLogs = {
                             VoiceBiometricsEngine.clearSecurityLogs(context)
                         }
@@ -622,6 +628,16 @@ fun VoiceBiometricsDetailSheet(
             }
         }
     }
+
+    activeVoiceMatchTarget?.let { (targetName, isBoss, genderOverride) ->
+        GeminiVoiceMatchModal(
+            speakerName = targetName,
+            isOwnerBoss = isBoss,
+            genderOverride = genderOverride,
+            onCompletedSummary = { msg -> onSpeakStatus(msg) },
+            onDismiss = { activeVoiceMatchTarget = null }
+        )
+    }
 }
 
 @Composable
@@ -629,19 +645,22 @@ private fun LiveTelemetryTab(
     bioState: VoiceBiometricsState,
     onCalibrateNoise: () -> Unit,
     onStartBossTraining: () -> Unit,
-    onCancelTraining: () -> Unit
+    onCancelTraining: () -> Unit,
+    onToggleAutoLearning: (Boolean) -> Unit
 ) {
     val activeAccent = when {
         bioState.isSuspectedSpoof -> PulseRose
         bioState.isOwnerBossVerified && bioState.hasOwnerBossProfile -> EmeraldSuccess
+        bioState.detectedGender == DetectedSpeakerGender.FEMALE -> FemaleAccentPink
+        bioState.detectedGender == DetectedSpeakerGender.CHILD -> AmberWarning
         else -> ElectricCyan
     }
 
-    // 1. Live Multi-Band Waveform & Speaker Telemetry Card
+    // 1. Live Multi-Band Waveform, Gender/Formant & Polite Addressing Card
     Surface(
         color = ObsidianCard,
         shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, activeAccent.copy(alpha = 0.5f)),
+        border = BorderStroke(1.dp, activeAccent.copy(alpha = 0.55f)),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -661,20 +680,21 @@ private fun LiveTelemetryTab(
                         fontWeight = FontWeight.ExtraBold
                     )
                     Text(
-                        text = "${bioState.detectedGender.labelBn} • পিচ: ${bioState.currentPitchHz}Hz • স্পেকট্রাম: ${bioState.spectralCentroidHz}Hz",
-                        color = Color(0xFF94A3B8),
-                        fontSize = 11.sp
+                        text = "${bioState.detectedGender.labelBn} (${bioState.genderConfidencePercent}%) • F0: ${bioState.currentPitchHz}Hz • F1:${bioState.formantF1Hz} / F2:${bioState.formantF2Hz}Hz",
+                        color = BioMutedSlate,
+                        fontSize = 10.6.sp
                     )
                 }
                 Surface(
-                    color = NeuralViolet.copy(alpha = 0.22f),
-                    shape = RoundedCornerShape(8.dp)
+                    color = activeAccent.copy(alpha = 0.18f),
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, activeAccent.copy(alpha = 0.5f))
                 ) {
                     Text(
-                        text = "${bioState.detectedMood.emoji} ${bioState.detectedMood.labelBn}",
-                        color = Color(0xFFE9D5FF),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
+                        text = "AI সম্বোধন: ${bioState.recommendedBanglaAddress}",
+                        color = activeAccent,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                     )
                 }
@@ -686,7 +706,7 @@ private fun LiveTelemetryTab(
                     .height(68.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(ObsidianBackground)
-                    .border(1.dp, activeAccent.copy(alpha = 0.25f), RoundedCornerShape(10.dp))
+                    .border(1.dp, activeAccent.copy(alpha = 0.28f), RoundedCornerShape(10.dp))
                     .padding(horizontal = 10.dp, vertical = 8.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -700,7 +720,7 @@ private fun LiveTelemetryTab(
                 )
             }
 
-            // Dual Confidence & Anti-Spoof Liveness Row
+            // Dual Match Confidence & Anti-Spoof Liveness Row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -721,9 +741,14 @@ private fun LiveTelemetryTab(
                             ringSize = 48.dp
                         )
                         Column {
-                            Text("ম্যাচ কনফিডেন্স", color = Color(0xFF94A3B8), fontSize = 10.sp)
+                            Text("ম্যাচ স্কোর", color = BioMutedSlate, fontSize = 10.sp)
                             Text(
-                                text = if (bioState.isOwnerBossVerified) "ভেরিফায়েড" else "গেস্ট / নতুন",
+                                text = when {
+                                    bioState.isSuspectedSpoof -> "ব্লকড"
+                                    bioState.isOwnerBossVerified && bioState.hasOwnerBossProfile -> "মালিক ✓"
+                                    bioState.isKnownEnrolledSpeaker -> "পরিচিত ✓"
+                                    else -> "নতুন বক্তা"
+                                },
                                 color = Color.White,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold
@@ -749,25 +774,215 @@ private fun LiveTelemetryTab(
                             ringSize = 48.dp
                         )
                         Column {
-                            Text("অ্যান্টি-স্পুফ শিল্ড", color = Color(0xFF94A3B8), fontSize = 10.sp)
+                            Text("অ্যান্টি-স্পুফ", color = BioMutedSlate, fontSize = 10.sp)
                             Text(
-                                text = if (bioState.isSuspectedSpoof) "⚠️ প্লেব্যাক রিস্ক" else "লাইভ মানুষ ✓",
+                                text = if (bioState.isSuspectedSpoof) "🚫 স্পিকার ব্লক!" else "লাইভ মানুষ ✓",
                                 color = spoofColor,
-                                fontSize = 11.5.sp,
+                                fontSize = 11.2.sp,
                                 fontWeight = FontWeight.Bold
                             )
                         }
                     }
                 }
             }
+
+            if (bioState.isSuspectedSpoof && bioState.spoofReasonBn.isNotBlank()) {
+                Surface(
+                    color = PulseRose.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, PulseRose.copy(alpha = 0.6f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "🛡️ ${bioState.spoofReasonBn}",
+                        color = PulseRose,
+                        fontSize = 10.8.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+            }
         }
     }
 
-    // 2. Adaptive Noise Filter & SNR Calibration Card
+    // 2. Boss 5-Step Deep Voice Calibration Studio + Auto-Learning
     Surface(
         color = ObsidianCard,
         shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.3f)),
+        border = BorderStroke(1.dp, EmeraldSuccess.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "🔐 মালিকের ৫-ধাপ ডিপ ভয়েস স্ক্যান",
+                    color = EmeraldSuccess,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+                Surface(
+                    color = EmeraldSuccess.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(6.dp)
+                ) {
+                    Text(
+                        text = "32D + Formant",
+                        color = EmeraldSuccess,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+
+            Text(
+                text = "স্বাভাবিক, দ্রুত, নিচু, প্রাণবন্ত ও সিকিউরিটি—এই ৫টি আলাদা টোনে আপনার কণ্ঠ স্ক্যান করলে ছেলে, মেয়ে, শিশু ও রেকর্ডিং থেকে আপনাকে নিখুঁতভাবে আলাদা করবে:",
+                color = BioMutedSlate,
+                fontSize = 10.6.sp,
+                lineHeight = 14.sp
+            )
+
+            VoiceBiometricsEngine.BOSS_CALIBRATION_SENTENCES.forEachIndexed { idx, sentence ->
+                val activeStep = bioState.isEnrolling && bioState.enrollmentIsOwnerBoss && bioState.enrollmentStepIndex == idx
+                val completedStep = bioState.isEnrolling && bioState.enrollmentIsOwnerBoss && bioState.enrollmentStepIndex > idx
+                Surface(
+                    color = when {
+                        activeStep -> Color(0xFF0A2E1B)
+                        completedStep -> Color(0xFF071D12)
+                        else -> ObsidianSurface
+                    },
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        when {
+                            activeStep -> EmeraldSuccess
+                            completedStep -> EmeraldSuccess.copy(alpha = 0.45f)
+                            else -> BioDividerDark
+                        }
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (completedStep) {
+                            Icon(
+                                imageVector = Icons.Default.CheckCircle,
+                                contentDescription = "সম্পন্ন",
+                                tint = EmeraldSuccess,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                        Text(
+                            text = sentence,
+                            color = if (activeStep) Color.White else if (completedStep) EmeraldSuccess else Color(0xFFCBD5E1),
+                            fontSize = 10.8.sp,
+                            fontWeight = if (activeStep) FontWeight.Bold else FontWeight.Normal,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
+            if (bioState.isEnrolling) {
+                LinearProgressIndicator(
+                    progress = { (bioState.enrollmentProgressPercent / 100f).coerceIn(0f, 1f) },
+                    color = AmberWarning,
+                    trackColor = ObsidianSurface,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onStartBossTraining,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = EmeraldSuccess,
+                        contentColor = Color.Black
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("sheet_start_boss_calibration_button")
+                ) {
+                    Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (bioState.isEnrolling) {
+                            "ভয়েস ম্যাচ খুলুন (${bioState.enrollmentStepIndex + 1}/${bioState.enrollmentTotalSteps})"
+                        } else {
+                            "Gemini ভয়েস ম্যাচ শুরু করুন (৫ ধাপ)"
+                        },
+                        fontSize = 11.8.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
+                if (bioState.isEnrolling) {
+                    OutlinedButton(
+                        onClick = onCancelTraining,
+                        modifier = Modifier.height(48.dp)
+                    ) {
+                        Text("বাতিল", color = PulseRose, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            HorizontalDivider(color = BioDividerDark)
+
+            // Auto-Learning Boss Voice Profile Toggle
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = EmeraldSuccess, modifier = Modifier.size(18.dp))
+                    Column {
+                        Text(
+                            text = "অটো-লার্নিং ভয়েস আপডেট (${bioState.bossAutoLearnCount}x)",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "মালিক প্রতিবার কথা বললে কণ্ঠ প্রোফাইল নিজে থেকেই আরও নিখুঁত হবে",
+                            color = BioMutedSlate,
+                            fontSize = 9.8.sp
+                        )
+                    }
+                }
+                Switch(
+                    checked = bioState.isAutoLearningEnabled,
+                    onCheckedChange = onToggleAutoLearning,
+                    colors = SwitchDefaults.colors(checkedThumbColor = Color.Black, checkedTrackColor = EmeraldSuccess)
+                )
+            }
+        }
+    }
+
+    // 3. Adaptive Noise Filter & SNR Calibration Card
+    Surface(
+        color = ObsidianCard,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.32f)),
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
@@ -777,15 +992,15 @@ private fun LiveTelemetryTab(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "🎛️ অ্যাডাপটিভ নয়েজ ফিল্টার ও SNR",
+                    text = "🎛️ অ্যাডাপটিভ রুম নয়েজ ফিল্টার ও SNR",
                     color = ElectricCyan,
-                    fontSize = 12.5.sp,
+                    fontSize = 12.2.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "রুম নয়েজ ফ্লোর: ${bioState.noiseFloorRms.toInt()} RMS • সিগন্যাল SNR: ${bioState.snrDb}dB",
+                    text = "রুম নয়েজ: ${bioState.noiseFloorRms.toInt()} RMS • সিগন্যাল SNR: ${bioState.snrDb}dB • সুইচ: ${bioState.speakerSwitchCount}",
                     color = Color(0xFFCBD5E1),
-                    fontSize = 10.8.sp
+                    fontSize = 10.4.sp
                 )
             }
             Button(
@@ -807,103 +1022,23 @@ private fun LiveTelemetryTab(
             }
         }
     }
-
-    // 3. Boss 3-Sentence Guided Calibration Studio
-    Surface(
-        color = ObsidianCard,
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, EmeraldSuccess.copy(alpha = 0.4f)),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Text(
-                text = "🔐 বসের মেইন ভয়েস লক ক্যালিব্রেশন (৩ ধাপ)",
-                color = EmeraldSuccess,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.ExtraBold
-            )
-            VoiceBiometricsEngine.BOSS_CALIBRATION_SENTENCES.forEachIndexed { idx, sentence ->
-                val activeStep = bioState.isEnrolling && bioState.enrollmentStepIndex == idx
-                Surface(
-                    color = if (activeStep) Color(0xFF123524) else ObsidianSurface,
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, if (activeStep) EmeraldSuccess else Color(0xFF283548)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = sentence,
-                        color = if (activeStep) Color.White else Color(0xFFCBD5E1),
-                        fontSize = 11.sp,
-                        fontWeight = if (activeStep) FontWeight.Bold else FontWeight.Normal,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
-                    )
-                }
-            }
-            if (bioState.isEnrolling) {
-                LinearProgressIndicator(
-                    progress = { (bioState.enrollmentProgressPercent / 100f).coerceIn(0f, 1f) },
-                    color = AmberWarning,
-                    trackColor = ObsidianSurface,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(6.dp)
-                        .clip(RoundedCornerShape(3.dp))
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = onStartBossTraining,
-                    enabled = !bioState.isEnrolling,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = EmeraldSuccess,
-                        contentColor = Color.Black
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("sheet_start_boss_calibration_button")
-                ) {
-                    Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = if (bioState.isEnrolling) "কণ্ঠ শোনা হচ্ছে (${bioState.enrollmentProgressPercent}%)..." else "বসের ভয়েস ট্রেনিং শুরু করুন",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.ExtraBold
-                    )
-                }
-                if (bioState.isEnrolling) {
-                    OutlinedButton(
-                        onClick = onCancelTraining,
-                        modifier = Modifier.height(48.dp)
-                    ) {
-                        Text("বাতিল", color = PulseRose, fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
-        }
-    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SpeakersAndRolesTab(
     bioState: VoiceBiometricsState,
-    onEnrollSpeaker: (String) -> Unit,
+    onEnrollSpeaker: (String, DetectedSpeakerGender) -> Unit,
     onChangeRole: (String, SpeakerRole, Boolean, Boolean, Boolean) -> Unit,
     onDeleteProfile: (String) -> Unit
 ) {
     var guestNameInput by remember { mutableStateOf("") }
+    var selectedGenderHint by remember { mutableStateOf(DetectedSpeakerGender.UNKNOWN) }
 
     Surface(
         color = ObsidianCard,
         shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.35f)),
+        border = BorderStroke(1.dp, EmeraldSuccess.copy(alpha = 0.35f)),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -911,15 +1046,15 @@ private fun SpeakersAndRolesTab(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
-                text = "➕ নতুন বক্তার কণ্ঠ ও রোল এনরোল করুন",
-                color = ElectricCyan,
+                text = "➕ নতুন বক্তার কণ্ঠ এনরোল করুন (ছেলে / মেয়ে / শিশু)",
+                color = EmeraldSuccess,
                 fontSize = 12.5.sp,
                 fontWeight = FontWeight.Bold
             )
             Text(
-                text = "কেউ নিজে নাম বললেই (যেমন: 'আমার নাম সিয়াম') অটো-সেভ হয়, অথবা নিচে নাম লিখে দ্রুত রেকর্ড করুন:",
-                color = Color(0xFF94A3B8),
-                fontSize = 10.8.sp
+                text = "নাম লিখে রেকর্ড করুন—অথবা অটো মোডে রাখলে ইঞ্জিন নিজেই ছেলে/মেয়ে/শিশু শনাক্ত করে ভদ্র সম্বোধন সেট করবে:",
+                color = BioMutedSlate,
+                fontSize = 10.5.sp
             )
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -929,23 +1064,45 @@ private fun SpeakersAndRolesTab(
                 OutlinedTextField(
                     value = guestNameInput,
                     onValueChange = { guestNameInput = it },
-                    placeholder = { Text("যেমন: সিয়াম, রাহাত, মীম", fontSize = 12.sp) },
+                    placeholder = { Text("যেমন: সিয়াম, মীম, রাহাত", fontSize = 12.sp) },
                     singleLine = true,
                     modifier = Modifier.weight(1f)
                 )
                 Button(
                     onClick = {
-                        onEnrollSpeaker(guestNameInput)
+                        onEnrollSpeaker(guestNameInput, selectedGenderHint)
                         guestNameInput = ""
                     },
                     enabled = !bioState.isEnrolling,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = ElectricCyan,
+                        containerColor = EmeraldSuccess,
                         contentColor = Color.Black
                     ),
                     modifier = Modifier.height(48.dp)
                 ) {
                     Text("রেকর্ড", fontWeight = FontWeight.ExtraBold)
+                }
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                val genderOptions = listOf(
+                    DetectedSpeakerGender.UNKNOWN to "অটো শনাক্ত",
+                    DetectedSpeakerGender.MALE to "👨 ছেলে (ভাইয়া)",
+                    DetectedSpeakerGender.FEMALE to "👩 মেয়ে (আপু)",
+                    DetectedSpeakerGender.CHILD to "🧒 শিশু (বাবু)"
+                )
+                genderOptions.forEach { (g, label) ->
+                    FilterChip(
+                        selected = selectedGenderHint == g,
+                        onClick = { selectedGenderHint = g },
+                        label = { Text(label, fontSize = 10.2.sp) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = EmeraldSuccess.copy(alpha = 0.22f),
+                            selectedLabelColor = EmeraldSuccess
+                        )
+                    )
                 }
             }
         }
@@ -962,7 +1119,7 @@ private fun SpeakersAndRolesTab(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Icon(Icons.Default.Mic, contentDescription = null, tint = Color(0xFF64748B), modifier = Modifier.size(32.dp))
+                Icon(Icons.Default.Mic, contentDescription = null, tint = BioMutedSlate, modifier = Modifier.size(32.dp))
                 Text(
                     text = "এখনো কোনো ভয়েস প্রোফাইল সেভ করা হয়নি",
                     color = Color.White,
@@ -970,8 +1127,8 @@ private fun SpeakersAndRolesTab(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "প্রথমে 'লাইভ মিটার' ট্যাব থেকে বসের ৩-বাক্য ক্যালিব্রেশন সম্পন্ন করুন।",
-                    color = Color(0xFF94A3B8),
+                    text = "প্রথমে 'লাইভ ইঞ্জিন' ট্যাব থেকে মালিকের ৫-ধাপ ডিপ ভয়েস স্ক্যান সম্পন্ন করুন।",
+                    color = BioMutedSlate,
                     fontSize = 11.sp
                 )
             }
@@ -983,7 +1140,7 @@ private fun SpeakersAndRolesTab(
                 shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(
                     1.dp,
-                    if (profile.isOwnerBoss) EmeraldSuccess.copy(alpha = 0.6f) else Color(0xFF283548)
+                    if (profile.isOwnerBoss) EmeraldSuccess.copy(alpha = 0.65f) else BioDividerDark
                 ),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -998,15 +1155,15 @@ private fun SpeakersAndRolesTab(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "${profile.speakerName} • ${profile.gender.labelBn} (${profile.meanPitchHz.toInt()}Hz)",
+                                text = "${profile.speakerName} • ${profile.gender.labelBn} (${profile.meanPitchHz.toInt()}Hz • ${profile.stepEmbeddings.size.coerceAtLeast(1)} লেয়ার)",
                                 color = if (profile.isOwnerBoss) EmeraldSuccess else Color.White,
-                                fontSize = 13.5.sp,
+                                fontSize = 13.2.sp,
                                 fontWeight = FontWeight.ExtraBold
                             )
                             Text(
-                                text = profile.speakingStyleSummaryBn,
-                                color = Color(0xFF94A3B8),
-                                fontSize = 10.5.sp,
+                                text = "${profile.speakingStyleSummaryBn}${if (profile.autoLearnUpdates > 0) " • ⚡ Auto-Learn ${profile.autoLearnUpdates}x" else ""}",
+                                color = BioMutedSlate,
+                                fontSize = 10.3.sp,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -1023,7 +1180,6 @@ private fun SpeakersAndRolesTab(
                         }
                     }
 
-                    // Role Selector Chips
                     Text("রোল নির্বাচন:", color = Color(0xFFCBD5E1), fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1049,16 +1205,15 @@ private fun SpeakersAndRolesTab(
                                 },
                                 label = { Text(role.labelBn, fontSize = 10.5.sp) },
                                 colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = ElectricCyan.copy(alpha = 0.22f),
-                                    selectedLabelColor = ElectricCyan
+                                    selectedContainerColor = EmeraldSuccess.copy(alpha = 0.22f),
+                                    selectedLabelColor = EmeraldSuccess
                                 )
                             )
                         }
                     }
 
-                    // Granular Permission Toggles
                     if (!profile.isOwnerBoss) {
-                        HorizontalDivider(color = Color(0xFF1E293B))
+                        HorizontalDivider(color = BioDividerDark)
                         PermissionToggleRow(
                             label = "সাধারণ কথাবার্তা ও চ্যাট",
                             checked = profile.allowGeneralChat,
@@ -1082,9 +1237,9 @@ private fun SpeakersAndRolesTab(
                         )
                     } else {
                         Text(
-                            text = "✓ বসের কণ্ঠে আনলিমিটেড ফুল এক্সেস সক্রিয় রয়েছে",
+                            text = "✓ মালিকের কণ্ঠে 'স্যার/বস' সম্বোধন ও আনলিমিটেড ফুল এক্সেস সক্রিয়",
                             color = EmeraldSuccess,
-                            fontSize = 10.8.sp,
+                            fontSize = 10.6.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
@@ -1126,12 +1281,13 @@ private fun SecurityAndLogsTab(
     bioState: VoiceBiometricsState,
     onToggleVoiceLock: (Boolean) -> Unit,
     onToggleAntiSpoofStrict: (Boolean) -> Unit,
+    onToggleAutoLearning: (Boolean) -> Unit,
     onClearLogs: () -> Unit
 ) {
     Surface(
         color = ObsidianCard,
         shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, NeuralViolet.copy(alpha = 0.4f)),
+        border = BorderStroke(1.dp, EmeraldSuccess.copy(alpha = 0.4f)),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -1150,17 +1306,18 @@ private fun SecurityAndLogsTab(
                 ) {
                     Icon(Icons.Default.Security, contentDescription = null, tint = EmeraldSuccess, modifier = Modifier.size(18.dp))
                     Column {
-                        Text("বসের ভয়েস সিকিউরিটি গেট", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
-                        Text("অনুমতি ছাড়া মেসেজ, কল, OTP ও ব্যাংক অ্যাপ ব্লক থাকবে", color = Color(0xFF94A3B8), fontSize = 10.sp)
+                        Text("মালিকের ভয়েস সিকিউরিটি গেট", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                        Text("মালিকের কণ্ঠ ছাড়া মেসেজ, কল, OTP ও ব্যাংক অ্যাপ ব্লক থাকবে", color = BioMutedSlate, fontSize = 10.sp)
                     }
                 }
                 Switch(
                     checked = bioState.isVoiceSecurityLockEnabled,
-                    onCheckedChange = onToggleVoiceLock
+                    onCheckedChange = onToggleVoiceLock,
+                    colors = SwitchDefaults.colors(checkedThumbColor = Color.Black, checkedTrackColor = EmeraldSuccess)
                 )
             }
 
-            HorizontalDivider(color = Color(0xFF1E293B))
+            HorizontalDivider(color = BioDividerDark)
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1174,13 +1331,39 @@ private fun SecurityAndLogsTab(
                 ) {
                     Icon(Icons.Default.Shield, contentDescription = null, tint = AmberWarning, modifier = Modifier.size(18.dp))
                     Column {
-                        Text("অ্যান্টি-স্পুফিং Strict শিল্ড", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
-                        Text("রেকর্ডেড বা লাউডস্পিকার কণ্ঠস্বর কঠোরভাবে প্রতিরোধ করবে", color = Color(0xFF94A3B8), fontSize = 10.sp)
+                        Text("অ্যান্টি-স্পুফিং Strict শিল্ড (স্পিকার ব্লক)", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                        Text("রেকর্ডেড বা ফোনের স্পিকার থেকে চালানো ভয়েস সাথে সাথে ব্লক করবে", color = BioMutedSlate, fontSize = 10.sp)
                     }
                 }
                 Switch(
                     checked = bioState.antiSpoofStrictMode,
-                    onCheckedChange = onToggleAntiSpoofStrict
+                    onCheckedChange = onToggleAntiSpoofStrict,
+                    colors = SwitchDefaults.colors(checkedThumbColor = Color.Black, checkedTrackColor = AmberWarning)
+                )
+            }
+
+            HorizontalDivider(color = BioDividerDark)
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(18.dp))
+                    Column {
+                        Text("অটো-লার্নিং ভয়েস আপডেট", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                        Text("হাই-কনফিডেন্সে মালিকের কণ্ঠ নিজেই আরও নিখুঁত করবে (${bioState.bossAutoLearnCount}x)", color = BioMutedSlate, fontSize = 10.sp)
+                    }
+                }
+                Switch(
+                    checked = bioState.isAutoLearningEnabled,
+                    onCheckedChange = onToggleAutoLearning,
+                    colors = SwitchDefaults.colors(checkedThumbColor = Color.Black, checkedTrackColor = EmeraldSuccess)
                 )
             }
         }
@@ -1192,7 +1375,7 @@ private fun SecurityAndLogsTab(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
-            text = "সিকিউরিটি ও বায়োমেট্রিক্স লগ (${bioState.securityLogs.size})",
+            text = "সিকিউরিটি ও স্পুফিং লগ (${bioState.securityLogs.size})",
             color = Color(0xFFCBD5E1),
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold
@@ -1211,8 +1394,8 @@ private fun SecurityAndLogsTab(
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(
-                text = "এখনো কোনো সিকিউরিটি ইভেন্ট বা সতর্কতা রেকর্ড হয়নি।",
-                color = Color(0xFF94A3B8),
+                text = "এখনো কোনো সিকিউরিটি ইভেন্ট বা স্পুফিং সতর্কতা রেকর্ড হয়নি।",
+                color = BioMutedSlate,
                 fontSize = 11.sp,
                 modifier = Modifier.padding(16.dp)
             )
@@ -1224,7 +1407,7 @@ private fun SecurityAndLogsTab(
                 shape = RoundedCornerShape(10.dp),
                 border = BorderStroke(
                     1.dp,
-                    if (log.isWarning) PulseRose.copy(alpha = 0.5f) else Color(0xFF1E293B)
+                    if (log.isWarning) PulseRose.copy(alpha = 0.55f) else BioDividerDark
                 ),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -1248,7 +1431,7 @@ private fun SecurityAndLogsTab(
                         )
                         Text(
                             text = "${log.speakerName} • ${log.timestampFormatted}",
-                            color = Color(0xFF94A3B8),
+                            color = BioMutedSlate,
                             fontSize = 9.5.sp
                         )
                     }

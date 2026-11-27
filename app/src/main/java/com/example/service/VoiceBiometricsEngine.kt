@@ -2,10 +2,17 @@ package com.example.service
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -44,9 +51,9 @@ enum class DetectedSpeakerGender(
         fun fromString(raw: String?): DetectedSpeakerGender {
             val v = raw?.trim()?.uppercase().orEmpty()
             return when {
-                v.contains("FEMALE") || v.contains("মেয়ে") || v.contains("মেয়ে") || v.contains("WOMAN") || v.contains("GIRL") -> FEMALE
-                v.contains("CHILD") || v.contains("শিশু") || v.contains("KID") || v.contains("BABY") -> CHILD
-                v.contains("MALE") || v.contains("ছেলে") || v.contains("MAN") || v.contains("BOY") -> MALE
+                v.contains("FEMALE") || v.contains("মেয়ে") || v.contains("মেয়ে") || v.contains("WOMAN") || v.contains("GIRL") || v.contains("আপু") -> FEMALE
+                v.contains("CHILD") || v.contains("শিশু") || v.contains("KID") || v.contains("BABY") || v.contains("বাচ্চা") -> CHILD
+                v.contains("MALE") || v.contains("ছেলে") || v.contains("MAN") || v.contains("BOY") || v.contains("ভাইয়া") -> MALE
                 else -> UNKNOWN
             }
         }
@@ -61,7 +68,7 @@ enum class SpeakerRole(
     val defaultAppControl: Boolean,
     val defaultSensitiveActions: Boolean
 ) {
-    OWNER_BOSS("OWNER_BOSS", "বস (Owner)", "Boss", true, true, true),
+    OWNER_BOSS("OWNER_BOSS", "মালিক / বস", "Owner Boss", true, true, true),
     TRUSTED_FAMILY("TRUSTED_FAMILY", "পরিবার (Trusted)", "Family", true, true, false),
     GUEST_FRIEND("GUEST_FRIEND", "অতিথি / বন্ধু", "Guest", true, false, false),
     RESTRICTED_CHILD("RESTRICTED_CHILD", "শিশু (Safe Mode)", "Child", true, false, false);
@@ -70,7 +77,7 @@ enum class SpeakerRole(
         fun fromString(raw: String?, isOwnerBossFallback: Boolean = false): SpeakerRole {
             val v = raw?.trim()?.uppercase().orEmpty()
             return when {
-                v.contains("BOSS") || v.contains("OWNER") || v.contains("বস") -> OWNER_BOSS
+                v.contains("BOSS") || v.contains("OWNER") || v.contains("বস") || v.contains("মালিক") -> OWNER_BOSS
                 v.contains("FAMILY") || v.contains("TRUSTED") || v.contains("পরিবার") -> TRUSTED_FAMILY
                 v.contains("CHILD") || v.contains("KID") || v.contains("শিশু") -> RESTRICTED_CHILD
                 v.contains("GUEST") || v.contains("FRIEND") || v.contains("অতিথি") || v.contains("বন্ধু") -> GUEST_FRIEND
@@ -137,11 +144,15 @@ data class EnrolledVoiceProfile(
     val maxPitchHz: Float = 175f,
     val pitchStdHz: Float = 16f,
     val spectralCentroidHz: Float = 1450f,
+    val formantF1Hz: Float = 480f,
+    val formantF2Hz: Float = 1480f,
     val speakingCadenceWpm: Int = 125,
     val speakingStyleSummaryBn: String = "স্পষ্ট ও স্বাভাবিক বাচনভঙ্গি",
     val signatureWords: List<String> = emptyList(),
     val sampleCount: Int = 1,
+    val autoLearnUpdates: Int = 0,
     val embedding: List<Float>,
+    val stepEmbeddings: List<List<Float>> = emptyList(),
     val enrolledAtFormatted: String,
     val role: SpeakerRole = if (isOwnerBoss) SpeakerRole.OWNER_BOSS else SpeakerRole.GUEST_FRIEND,
     val allowGeneralChat: Boolean = true,
@@ -159,14 +170,18 @@ data class EnrolledVoiceProfile(
         put("maxPitchHz", maxPitchHz.toDouble())
         put("pitchStdHz", pitchStdHz.toDouble())
         put("spectralCentroidHz", spectralCentroidHz.toDouble())
+        put("formantF1Hz", formantF1Hz.toDouble())
+        put("formantF2Hz", formantF2Hz.toDouble())
         put("speakingCadenceWpm", speakingCadenceWpm)
         put("speakingStyleSummaryBn", speakingStyleSummaryBn)
-        put("signatureWords", JSONArray().apply {
-            signatureWords.forEach { put(it) }
-        })
+        put("signatureWords", JSONArray().apply { signatureWords.forEach { put(it) } })
         put("sampleCount", sampleCount)
-        put("embedding", JSONArray().apply {
-            embedding.forEach { put(it.toDouble()) }
+        put("autoLearnUpdates", autoLearnUpdates)
+        put("embedding", JSONArray().apply { embedding.forEach { put(it.toDouble()) } })
+        put("stepEmbeddings", JSONArray().apply {
+            stepEmbeddings.forEach { stepVec ->
+                put(JSONArray().apply { stepVec.forEach { put(it.toDouble()) } })
+            }
         })
         put("enrolledAtFormatted", enrolledAtFormatted)
         put("role", role.id)
@@ -188,6 +203,20 @@ data class EnrolledVoiceProfile(
                 }
             }
             if (emb.isEmpty()) return null
+
+            val stepEmbs = mutableListOf<List<Float>>()
+            val stepArr = obj.optJSONArray("stepEmbeddings")
+            if (stepArr != null) {
+                for (i in 0 until stepArr.length()) {
+                    val inner = stepArr.optJSONArray(i) ?: continue
+                    val vec = mutableListOf<Float>()
+                    for (j in 0 until inner.length()) {
+                        vec.add(inner.optDouble(j, 0.0).toFloat())
+                    }
+                    if (vec.isNotEmpty()) stepEmbs.add(vec)
+                }
+            }
+
             val wordsArr = obj.optJSONArray("signatureWords")
             val words = mutableListOf<String>()
             if (wordsArr != null) {
@@ -200,21 +229,36 @@ data class EnrolledVoiceProfile(
             val isBoss = obj.optBoolean("isOwnerBoss", false)
             val parsedRole = SpeakerRole.fromString(obj.optString("role", ""), isOwnerBossFallback = isBoss)
             val enrolledAt = obj.optString("enrolledAtFormatted", "")
+            val parsedGender = DetectedSpeakerGender.fromString(obj.optString("gender", "MALE"))
+            val defaultF1 = when (parsedGender) {
+                DetectedSpeakerGender.FEMALE -> 560f
+                DetectedSpeakerGender.CHILD -> 690f
+                else -> 460f
+            }
+            val defaultF2 = when (parsedGender) {
+                DetectedSpeakerGender.FEMALE -> 1780f
+                DetectedSpeakerGender.CHILD -> 2260f
+                else -> 1360f
+            }
             return EnrolledVoiceProfile(
                 id = obj.optString("id").ifBlank { "vp_${name.lowercase()}" },
                 speakerName = name,
                 isOwnerBoss = isBoss,
-                gender = DetectedSpeakerGender.fromString(obj.optString("gender", "MALE")),
+                gender = parsedGender,
                 meanPitchHz = meanP,
                 minPitchHz = obj.optDouble("minPitchHz", (meanP - 25f).toDouble()).toFloat(),
                 maxPitchHz = obj.optDouble("maxPitchHz", (meanP + 30f).toDouble()).toFloat(),
                 pitchStdHz = obj.optDouble("pitchStdHz", 18.0).toFloat(),
                 spectralCentroidHz = obj.optDouble("spectralCentroidHz", 1450.0).toFloat(),
+                formantF1Hz = obj.optDouble("formantF1Hz", defaultF1.toDouble()).toFloat(),
+                formantF2Hz = obj.optDouble("formantF2Hz", defaultF2.toDouble()).toFloat(),
                 speakingCadenceWpm = obj.optInt("speakingCadenceWpm", 125),
                 speakingStyleSummaryBn = obj.optString("speakingStyleSummaryBn", "স্পষ্ট ও স্বাভাবিক বাচনভঙ্গি"),
                 signatureWords = words,
                 sampleCount = obj.optInt("sampleCount", 1).coerceAtLeast(1),
+                autoLearnUpdates = obj.optInt("autoLearnUpdates", 0).coerceAtLeast(0),
                 embedding = emb,
+                stepEmbeddings = stepEmbs,
                 enrolledAtFormatted = enrolledAt,
                 role = parsedRole,
                 allowGeneralChat = obj.optBoolean("allowGeneralChat", parsedRole.defaultGeneralChat),
@@ -234,8 +278,12 @@ data class VoiceBiometricsState(
     val hasOwnerBossProfile: Boolean = false,
     val isVoiceSecurityLockEnabled: Boolean = true,
     val detectedGender: DetectedSpeakerGender = DetectedSpeakerGender.MALE,
+    val genderConfidencePercent: Int = 0,
+    val recommendedBanglaAddress: String = "স্যার",
     val currentPitchHz: Int = 0,
     val spectralCentroidHz: Int = 0,
+    val formantF1Hz: Int = 0,
+    val formantF2Hz: Int = 0,
     val similarityScorePercent: Int = 0,
     val liveVoiceRmsLevel: Float = 0f,
     val isCurrentlySpeaking: Boolean = false,
@@ -243,54 +291,127 @@ data class VoiceBiometricsState(
     val enrollmentTargetName: String = "",
     val enrollmentIsOwnerBoss: Boolean = true,
     val enrollmentStepIndex: Int = 0,
-    val enrollmentTotalSteps: Int = 3,
+    val enrollmentTotalSteps: Int = 5,
     val currentCalibrationSentenceBn: String = "",
     val enrollmentProgressPercent: Int = 0,
+    // Gemini / Google Assistant-style Word-by-Word Voice Match live state
+    val enrollmentPhrases: List<String> = emptyList(),
+    val enrollmentStepToneLabelBn: String = "স্বাভাবিক কণ্ঠ",
+    val currentStepWords: List<String> = emptyList(),
+    val matchedWordFlags: List<Boolean> = emptyList(),
+    val matchedWordCount: Int = 0,
+    val liveRecognizedWordsText: String = "",
+    val isStepJustCompleted: Boolean = false,
+    val isEnrollmentCompletedSuccess: Boolean = false,
+    val enrollmentCompletedSummaryBn: String = "",
+    val enrollmentStatusHintBn: String = "মাইকের কাছে স্বাভাবিক গলায় উপরের কথাটি বলুন",
     val enrolledProfiles: List<EnrolledVoiceProfile> = emptyList(),
-    val liveHudBadgeText: String = "🎙️ ভয়েস বায়োমেট্রিক্স প্রস্তুত • বসের ভয়েস ট্রেনিং করুন",
+    val liveHudBadgeText: String = "🎙️ ভয়েস বায়োমেট্রিক্স প্রস্তুত • ৫ ধাপের ভয়েস ম্যাচ করুন",
     val lastSecurityGateEventBn: String = "",
-    // Advanced telemetry fields
+    // Advanced telemetry & deep acoustic fields
     val waveformBars: List<Float> = List(14) { 0.08f },
     val noiseFloorRms: Float = 90f,
     val snrDb: Int = 18,
     val isNoiseCalibrating: Boolean = false,
     val antiSpoofLivenessScore: Int = 96,
     val isSuspectedSpoof: Boolean = false,
-    val antiSpoofStrictMode: Boolean = false,
+    val antiSpoofStrictMode: Boolean = true,
     val spoofReasonBn: String = "",
+    val isAutoLearningEnabled: Boolean = true,
+    val bossAutoLearnCount: Int = 0,
+    val speakerSwitchCount: Int = 0,
     val detectedMood: DetectedSpeakerMood = DetectedSpeakerMood.CALM,
     val activeSpeakerRole: SpeakerRole = SpeakerRole.OWNER_BOSS,
     val securityLogs: List<VoiceSecurityLogEntry> = emptyList()
 )
 
+private data class GenderClassificationResult(
+    val gender: DetectedSpeakerGender,
+    val confidencePercent: Int,
+    val maleScore: Float,
+    val femaleScore: Float,
+    val childScore: Float
+)
+
+private data class LivenessAnalysisResult(
+    val score: Int,
+    val primaryReasonBn: String
+)
+
 /**
- * Advanced Biometric Speaker Identification, Guided 3-Sentence Boss Voice Calibration,
- * Automatic Guest Introduction ("আগে নাম জেনে কণ্ঠ ও কথা বলার ধরন চিনে নেওয়া"),
- * and Real-Time Male/Female/Child Gender Detection Engine.
+ * Archer Deep Acoustic Voice Biometrics Engine v2.0:
+ * 1. 32-Dimensional Deep Acoustic Voiceprint (16 Mel Filterbanks + 10 DCT Cepstral MFCCs + F0/F1/F2/F3 + Spectral Tilt + Crest).
+ * 2. 5-Step Deep Boss Voice Calibration with Multi-Centroid Sub-Embeddings + Continuous Auto-Learning.
+ * 3. Deep Multi-Factor Male / Female / Child Acoustic Classifier (Pitch F0 + Vocal Tract Formants F1/F2/F3 + Spectral Tilt).
+ * 4. Multi-Factor Recorded & Phone-Speaker Anti-Spoofing Liveness Shield (Sub-bass rolloff, boxy 1-2kHz resonance, HF cutoff, micro-jitter, dynamic compression).
+ * 5. Real-Time Per-Utterance Acoustic Change Detection & Instant Live Speaker Switching with Polite Addressing Rules.
  */
 object VoiceBiometricsEngine {
     private const val PREFS_NAME = "archer_voice_biometrics_prefs"
     private const val KEY_PROFILES_JSON = "enrolled_voice_profiles_json"
     private const val KEY_SECURITY_LOCK_ENABLED = "voice_security_lock_enabled"
     private const val KEY_ANTI_SPOOF_STRICT = "voice_anti_spoof_strict_mode"
+    private const val KEY_AUTO_LEARNING_ENABLED = "voice_auto_learning_enabled"
     private const val KEY_NOISE_FLOOR_RMS = "voice_adaptive_noise_floor_rms"
     private const val KEY_SECURITY_LOGS_JSON = "voice_security_logs_json"
     private const val SAMPLE_RATE = 16000
-    private const val EMBEDDING_DIM = 16
+    private const val EMBEDDING_DIM = 32
     private const val WAVEFORM_BAR_COUNT = 14
 
     /**
-     * 3 Guided Calibration Sentences designed to capture Boss's full vocal frequency range,
-     * Bangla vowels/consonants, formant timbre, and speaking cadence.
+     * 5 Guided Gemini-Style Voice Match Phrases:
+     * Short, crisp phrases (5-6 words each) that turn bright white word-by-word as Boss reads them aloud!
      */
+    val BOSS_CALIBRATION_TONE_LABELS = listOf(
+        "স্বাভাবিক সম্বোধন",
+        "দৃঢ় নির্দেশ",
+        "সিকিউরিটি লক",
+        "প্রশ্ন ও স্বর",
+        "মালিক ভেরিফিকেশন"
+    )
+
     val BOSS_CALIBRATION_SENTENCES = listOf(
-        "১. হ্যালো আর্চার, আমি তোমার বস বলছি—আমার কণ্ঠস্বর ও কথা বলার ধরন চিনে রাখো।",
-        "২. আমার আদেশ ছাড়া কোনো গোপন ফাইল বা মেসেজ কাউকে পাঠাবে না।",
-        "৩. তুমি আমার সব মেমোরি ও ব্রেইন ডাটা গুগল ড্রাইভে সবসময় সুরক্ষিত রাখবে।"
+        "হ্যালো আর্চার আমি তোমার বস",
+        "ওকে আর্চার আমার মেসেজ চেক করো",
+        "হেই আর্চার আমার ভয়েস লক করো",
+        "আর্চার আজকের আবহাওয়া কেমন আছে",
+        "আমি মালিক আমার কণ্ঠ চিনে রাখো"
     )
 
     val BOSS_CALIBRATION_KEYWORDS = listOf(
-        "আর্চার", "বস", "মেমোরি", "গুগল ড্রাইভ", "সিকিউরিটি লক"
+        "হ্যালো আর্চার", "ওকে আর্চার", "হেই আর্চার", "ভয়েস লক", "আমি মালিক"
+    )
+
+    fun buildGuestVoiceMatchPhrases(guestName: String): List<String> {
+        val clean = guestName.trim().ifBlank { "মেহমান" }
+        return listOf(
+            "হ্যালো আর্চার আমার নাম $clean",
+            "আমি $clean কথা বলছি",
+            "আর্চার আমার কণ্ঠ চিনে রাখো"
+        )
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var enrollmentSpeechRecognizer: SpeechRecognizer? = null
+    private var enrollmentStepCompleteJob: Job? = null
+    private var activeEnrollmentContext: Context? = null
+    private var activeEnrollmentOnComplete: ((String) -> Unit)? = null
+    private var activeEnrollmentGenderOverride: DetectedSpeakerGender? = null
+    private var activeEnrollmentPhrases: List<String> = BOSS_CALIBRATION_SENTENCES
+    private var activeEnrollmentToneLabels: List<String> = BOSS_CALIBRATION_TONE_LABELS
+
+    @Volatile
+    private var lastEnrollmentSttMatchAtMs: Long = 0L
+
+    @Volatile
+    private var enrollmentVoicedFramesThisStep: Int = 0
+
+    @Volatile
+    private var enrollmentStepTransitioning: Boolean = false
+
+    private val MEL_BAND_CENTERS_HZ = floatArrayOf(
+        120f, 175f, 240f, 320f, 420f, 540f, 690f, 870f,
+        1090f, 1360f, 1690f, 2090f, 2580f, 3180f, 3920f, 4850f
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -300,20 +421,32 @@ object VoiceBiometricsEngine {
     @Volatile
     private var isInitialized = false
 
-    // Rolling window of recent voiced acoustic frames (~6 seconds of active speech)
-    private val rollingFrameLock = Any()
-    private val rollingPitchHistory = ArrayDeque<Float>(120)
-    private val rollingCentroidHistory = ArrayDeque<Float>(120)
-    private val rollingEmbeddings = ArrayDeque<FloatArray>(120)
-    private val rollingSpokenWords = ArrayDeque<String>(40)
-    private val rollingAntiSpoofScores = ArrayDeque<Int>(24)
-    private val rollingRmsHistory = ArrayDeque<Float>(30)
-    private val rollingTranscriptTimestamps = ArrayDeque<Long>(16)
+    @Volatile
+    private var onLiveSpeakerChangedListener: ((VoiceBiometricsState) -> Unit)? = null
 
-    // Active enrollment & noise calibration buffers
+    fun setOnLiveSpeakerChangedListener(listener: ((VoiceBiometricsState) -> Unit)?) {
+        onLiveSpeakerChangedListener = listener
+    }
+
+    // Rolling acoustic windows (fast utterance tracking + change-point reset)
+    private val rollingFrameLock = Any()
+    private val rollingPitchHistory = ArrayDeque<Float>(60)
+    private val rollingCentroidHistory = ArrayDeque<Float>(60)
+    private val rollingF1History = ArrayDeque<Float>(60)
+    private val rollingF2History = ArrayDeque<Float>(60)
+    private val rollingEmbeddings = ArrayDeque<FloatArray>(60)
+    private val rollingGenderVotes = ArrayDeque<DetectedSpeakerGender>(12)
+    private val rollingSpokenWords = ArrayDeque<String>(40)
+    private val rollingAntiSpoofScores = ArrayDeque<Int>(16)
+    private val rollingRmsHistory = ArrayDeque<Float>(24)
+
+    // Active 5-step enrollment & noise calibration buffers
     private val enrollmentPitches = mutableListOf<Float>()
     private val enrollmentCentroids = mutableListOf<Float>()
+    private val enrollmentF1s = mutableListOf<Float>()
+    private val enrollmentF2s = mutableListOf<Float>()
     private val enrollmentEmbeddings = mutableListOf<FloatArray>()
+    private val enrollmentStepBuckets = Array(5) { mutableListOf<FloatArray>() }
     private val noiseCalibrationSamples = mutableListOf<Float>()
     private var standaloneEnrollmentJob: Job? = null
     private var noiseCalibrationJob: Job? = null
@@ -328,6 +461,9 @@ object VoiceBiometricsEngine {
     private var lastVerifiedBossAtMs: Long = 0L
 
     @Volatile
+    private var lastAutoLearnAtMs: Long = 0L
+
+    @Volatile
     private var unknownSpeakerConsecutiveFrames: Int = 0
 
     @Volatile
@@ -336,42 +472,50 @@ object VoiceBiometricsEngine {
     @Volatile
     private var lastSecurityLogAtMs: Long = 0L
 
+    @Volatile
+    private var lastEmittedSpeakerSig: String = ""
+
+    @Volatile
+    private var lastSpeakerNotifyAtMs: Long = 0L
+
     fun init(context: Context) {
         if (isInitialized) return
         isInitialized = true
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val lockEnabled = prefs.getBoolean(KEY_SECURITY_LOCK_ENABLED, true)
-        val strictAntiSpoof = prefs.getBoolean(KEY_ANTI_SPOOF_STRICT, false)
+        val strictAntiSpoof = prefs.getBoolean(KEY_ANTI_SPOOF_STRICT, true)
+        val autoLearnEnabled = prefs.getBoolean(KEY_AUTO_LEARNING_ENABLED, true)
         val savedNoiseFloor = prefs.getFloat(KEY_NOISE_FLOOR_RMS, 90f).coerceIn(45f, 450f)
         val rawJson = prefs.getString(KEY_PROFILES_JSON, "[]").orEmpty()
         val loaded = parseProfilesJson(rawJson)
         val savedLogs = parseSecurityLogsJson(prefs.getString(KEY_SECURITY_LOGS_JSON, "[]").orEmpty())
         val hasBoss = loaded.any { it.isOwnerBoss }
         val bossProf = loaded.firstOrNull { it.isOwnerBoss }
+        val initGender = bossProf?.gender ?: DetectedSpeakerGender.MALE
         _state.value = _state.value.copy(
             enrolledProfiles = loaded,
             hasOwnerBossProfile = hasBoss,
             isVoiceSecurityLockEnabled = lockEnabled,
             antiSpoofStrictMode = strictAntiSpoof,
+            isAutoLearningEnabled = autoLearnEnabled,
+            bossAutoLearnCount = bossProf?.autoLearnUpdates ?: 0,
             noiseFloorRms = savedNoiseFloor,
             isOwnerBossVerified = true,
             activeSpeakerName = bossProf?.speakerName ?: "বস",
             activeSpeakerRole = bossProf?.role ?: SpeakerRole.OWNER_BOSS,
-            detectedGender = bossProf?.gender ?: DetectedSpeakerGender.MALE,
+            detectedGender = initGender,
+            recommendedBanglaAddress = "স্যার",
+            enrollmentTotalSteps = BOSS_CALIBRATION_SENTENCES.size,
             currentCalibrationSentenceBn = BOSS_CALIBRATION_SENTENCES.first(),
             securityLogs = savedLogs,
             liveHudBadgeText = if (hasBoss) {
-                "🎙️ বক্তা: ${bossProf?.speakerName ?: "বস"} (${(bossProf?.gender ?: DetectedSpeakerGender.MALE).labelEn} • Verified)"
+                "👑 মালিক: ${bossProf?.speakerName ?: "বস"} (${initGender.labelBn} • লকড ✓)"
             } else {
-                "🎙️ স্যারের ভয়েস ট্রেনিং করুন (৩টি বাক্য পড়ে মেইন ভয়েস লক করুন)"
+                "🎙️ ৫ ধাপের ডিপ ভয়েস স্ক্যান করে মালিকের কণ্ঠ লক করুন"
             }
         )
     }
 
-    /**
-     * Restores enrolled voice profiles downloaded from Google Drive (`/AI_OS_Memory/Voice_Profiles/All_Enrolled_Voice_Profiles.json`)
-     * so the AI immediately remembers Boss and all enrolled speakers across devices/installs.
-     */
     fun restoreProfilesFromCloudJson(context: Context, cloudJson: String) {
         if (cloudJson.isBlank()) return
         init(context)
@@ -394,8 +538,9 @@ object VoiceBiometricsEngine {
         _state.value = _state.value.copy(
             enrolledProfiles = merged,
             hasOwnerBossProfile = hasBoss,
+            bossAutoLearnCount = bossProf?.autoLearnUpdates ?: 0,
             liveHudBadgeText = if (hasBoss) {
-                "🎙️ বক্তা: ${bossProf?.speakerName ?: "বস"} (${(bossProf?.gender ?: DetectedSpeakerGender.MALE).labelEn} • Drive Restored)"
+                "👑 মালিক: ${bossProf?.speakerName ?: "বস"} (${(bossProf?.gender ?: DetectedSpeakerGender.MALE).labelBn} • Drive Restored)"
             } else {
                 _state.value.liveHudBadgeText
             }
@@ -410,7 +555,7 @@ object VoiceBiometricsEngine {
             .putBoolean(KEY_SECURITY_LOCK_ENABLED, enabled)
             .apply()
         val msg = if (enabled) {
-            "🔒 বসের ভয়েস সিকিউরিটি লক চালু করা হয়েছে।"
+            "🔒 মালিকের ভয়েস সিকিউরিটি লক চালু করা হয়েছে।"
         } else {
             "🔓 ভয়েস সিকিউরিটি লক সাময়িকভাবে বন্ধ করা হয়েছে।"
         }
@@ -430,7 +575,7 @@ object VoiceBiometricsEngine {
             .putBoolean(KEY_ANTI_SPOOF_STRICT, strict)
             .apply()
         val msg = if (strict) {
-            "🛡️ অ্যান্টি-স্পুফিং শিল্ড 'Strict' মোডে চালু হয়েছে—রেকর্ডেড বা লাউডস্পিকার কণ্ঠ কঠোরভাবে ব্লক হবে।"
+            "🛡️ অ্যান্টি-স্পুফিং শিল্ড 'Strict' মোডে চালু—রেকর্ডেড বা ফোনের স্পিকার থেকে চালানো ভয়েস সাথে সাথে ব্লক হবে।"
         } else {
             "🛡️ অ্যান্টি-স্পুফিং শিল্ড 'Standard' মোডে রাখা হয়েছে।"
         }
@@ -439,6 +584,26 @@ object VoiceBiometricsEngine {
             lastSecurityGateEventBn = msg
         )
         appendSecurityLog(context, "SHIELD_MODE", _state.value.activeSpeakerName, msg, isWarning = false)
+        return msg
+    }
+
+    fun setAutoLearningEnabled(context: Context, enabled: Boolean): String {
+        init(context)
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUTO_LEARNING_ENABLED, enabled)
+            .apply()
+        val msg = if (enabled) {
+            "🧠 অটো-লার্নিং চালু—বস প্রতিবার কথা বললে ভয়েস প্রিন্ট নিজে থেকেই আরও নিখুঁত হবে।"
+        } else {
+            "🧠 অটো-লার্নিং ভয়েস আপডেট সাময়িকভাবে বন্ধ করা হয়েছে।"
+        }
+        _state.value = _state.value.copy(
+            isAutoLearningEnabled = enabled,
+            lastSecurityGateEventBn = msg
+        )
+        appendSecurityLog(context, "AUTO_LEARN", _state.value.activeSpeakerName, msg, isWarning = false)
         return msg
     }
 
@@ -475,7 +640,7 @@ object VoiceBiometricsEngine {
             enrolledProfiles = mutable,
             activeSpeakerRole = if (currentActive) updated.role else _state.value.activeSpeakerRole
         )
-        val msg = "✅ '${updated.speakerName}'-এর রোল '${updated.role.labelBn}' (Chat: $allowGeneralChat, Apps: $allowAppControl, Sensitive: $allowSensitiveActions) সেট করা হয়েছে।"
+        val msg = "✅ '${updated.speakerName}'-এর রোল '${updated.role.labelBn}' সেট করা হয়েছে।"
         appendSecurityLog(context, "ROLE_CHANGED", updated.speakerName, msg, isWarning = false)
         return msg
     }
@@ -579,9 +744,13 @@ object VoiceBiometricsEngine {
     }
 
     /**
-     * Real-time 16kHz PCM audio frame analyzer called from `MultimodalLiveService` or standalone calibration.
-     * Includes adaptive noise-floor tracking, pre-emphasis rumble filtering, 14-band waveform extraction,
-     * anti-spoofing liveness analysis, and real-time emotion/mood inference.
+     * Real-time 16kHz PCM deep acoustic analyzer called from `MultimodalLiveService` or standalone calibration.
+     * Detects:
+     * - Acoustic speaker change-points in real time (flushing stale speaker history within ~0.3s)
+     * - F0 fundamental pitch + F1/F2/F3 vocal tract formants -> deep Male / Female / Child classification
+     * - 32-dim Mel + MFCC-DCT voiceprint matching against Multi-Centroid Boss & Guest profiles
+     * - 6-factor Anti-Spoofing Liveness Guard against phone speakers & recorded playback
+     * - High-confidence Auto-Learning for Boss voiceprint
      */
     fun processIncoming16kHzPcmFrame(
         context: Context,
@@ -594,12 +763,13 @@ object VoiceBiometricsEngine {
         if (fromLiveStream) {
             lastLiveMicStreamFrameAtMs = now
         }
-        val minInterval = if (_state.value.isEnrolling) 32L else 55L
+        val minInterval = if (_state.value.isEnrolling) 30L else 48L
         if (now - lastAnalyzedFrameAtMs < minInterval) return
 
         val sampleCount = pcm16LeBytes.size / 2
         val rawSamples = FloatArray(sampleCount)
         var sumSq = 0.0
+        var maxAbsSample = 1f
         var clipCount = 0
         var i = 0
         var sIdx = 0
@@ -608,14 +778,16 @@ object VoiceBiometricsEngine {
             val hi = pcm16LeBytes[i + 1].toInt()
             val v = ((hi shl 8) or lo).toShort().toFloat()
             rawSamples[sIdx++] = v
+            val av = abs(v)
+            if (av > maxAbsSample) maxAbsSample = av
             sumSq += (v * v).toDouble()
-            if (abs(v) >= 31200f) clipCount++
+            if (av >= 31000f) clipCount++
             i += 2
         }
         val rms = sqrt(sumSq / sampleCount.coerceAtLeast(1)).toFloat()
+        val crestFactor = (maxAbsSample / rms.coerceAtLeast(1f)).coerceIn(1f, 12f)
         val normRms = (rms / 2200f).coerceIn(0f, 1f)
 
-        // If calibrating quiet noise floor, capture raw RMS directly
         if (_state.value.isNoiseCalibrating) {
             synchronized(rollingFrameLock) {
                 noiseCalibrationSamples.add(rms)
@@ -628,26 +800,41 @@ object VoiceBiometricsEngine {
             return
         }
 
-        // First-order pre-emphasis high-pass copy to attenuate 50/60Hz fan/AC hum
+        // Pre-emphasis filter for crisp formant & cepstral extraction
         val cleanSamples = FloatArray(sampleCount)
         if (sampleCount > 0) {
             cleanSamples[0] = rawSamples[0]
             for (k in 1 until sampleCount) {
-                cleanSamples[k] = rawSamples[k] - 0.92f * rawSamples[k - 1]
+                cleanSamples[k] = rawSamples[k] - 0.94f * rawSamples[k - 1]
             }
         }
 
         val currentNoiseFloor = _state.value.noiseFloorRms.coerceIn(55f, 420f)
-        val dynamicGate = max(125f, currentNoiseFloor * 1.65f)
+        val dynamicGate = max(120f, currentNoiseFloor * 1.60f)
         val snrDb = (20.0 * log10((rms.coerceAtLeast(12f) / currentNoiseFloor.coerceAtLeast(25f)).toDouble()))
             .toInt()
             .coerceIn(0, 48)
 
-        // Gentle adaptive noise floor tracking during low-energy background frames
         if (rms < dynamicGate) {
             val updatedFloor = (currentNoiseFloor * 0.96f + rms.coerceIn(50f, 380f) * 0.04f).coerceIn(55f, 420f)
             val decayedBars = _state.value.waveformBars.map { (it * 0.65f).coerceAtLeast(0.07f) }
-            val stillSpeaking = (now - lastAnalyzedFrameAtMs) <= 1400L && _state.value.isCurrentlySpeaking
+            val silenceGapMs = now - lastAnalyzedFrameAtMs
+            val stillSpeaking = silenceGapMs <= 1150L && _state.value.isCurrentlySpeaking
+
+            // Clear stale acoustic history after a natural pause (~1.6s) so the NEXT utterance starts fresh for instant speaker detection
+            if (silenceGapMs in 1600L..1950L && !_state.value.isEnrolling) {
+                synchronized(rollingFrameLock) {
+                    if (rollingPitchHistory.size > 2) {
+                        rollingPitchHistory.clear()
+                        rollingCentroidHistory.clear()
+                        rollingF1History.clear()
+                        rollingF2History.clear()
+                        rollingEmbeddings.clear()
+                        rollingGenderVotes.clear()
+                    }
+                }
+            }
+
             _state.value = _state.value.copy(
                 noiseFloorRms = updatedFloor,
                 snrDb = if (stillSpeaking) _state.value.snrDb else 0,
@@ -661,7 +848,7 @@ object VoiceBiometricsEngine {
 
         val waveformBars = extractMultiBandWaveform(rawSamples, SAMPLE_RATE, _state.value.waveformBars)
         val pitchHz = estimateFundamentalPitchYinHz(rawSamples, SAMPLE_RATE)
-        if (pitchHz !in 72f..420f) {
+        if (pitchHz !in 72f..440f) {
             _state.value = _state.value.copy(
                 liveVoiceRmsLevel = normRms,
                 waveformBars = waveformBars,
@@ -671,36 +858,82 @@ object VoiceBiometricsEngine {
         }
 
         val spectralCentroid = computeSpectralCentroidHz(cleanSamples, SAMPLE_RATE)
-        val embedding = extractNormalizedVocalTimbreEmbedding(rawSamples, SAMPLE_RATE, pitchHz, spectralCentroid)
-        val frameLivenessScore = estimateAcousticLivenessScore(
+        val formants = estimateVocalTractFormants(cleanSamples, SAMPLE_RATE)
+        val embedding = extractDeep32DimVoiceprint(
             rawSamples = rawSamples,
+            cleanSamples = cleanSamples,
             sampleRate = SAMPLE_RATE,
-            clipFraction = clipCount.toFloat() / sampleCount.coerceAtLeast(1)
+            pitchHz = pitchHz,
+            centroidHz = spectralCentroid,
+            f1Hz = formants.first,
+            f2Hz = formants.second,
+            f3Hz = formants.third,
+            crestFactor = crestFactor
+        )
+        val livenessResult = estimateDeepAcousticLiveness(
+            rawSamples = rawSamples,
+            cleanSamples = cleanSamples,
+            sampleRate = SAMPLE_RATE,
+            clipFraction = clipCount.toFloat() / sampleCount.coerceAtLeast(1),
+            crestFactor = crestFactor
+        )
+        val frameGender = classifyGenderAndAgeGroupDetailed(
+            pitchHz = pitchHz,
+            centroidHz = spectralCentroid,
+            f1Hz = formants.first,
+            f2Hz = formants.second,
+            f3Hz = formants.third
         )
 
         var collectedEnrollmentFrames = 0
         val avgLiveness: Int
         val moodEstimate: DetectedSpeakerMood
         synchronized(rollingFrameLock) {
-            if (rollingPitchHistory.size >= 110) rollingPitchHistory.removeFirst()
-            if (rollingCentroidHistory.size >= 110) rollingCentroidHistory.removeFirst()
-            if (rollingEmbeddings.size >= 110) rollingEmbeddings.removeFirst()
-            if (rollingAntiSpoofScores.size >= 14) rollingAntiSpoofScores.removeFirst()
-            if (rollingRmsHistory.size >= 20) rollingRmsHistory.removeFirst()
+            // REAL-TIME ACOUSTIC CHANGE-POINT DETECTION:
+            // If pitch jumps sharply OR timbre diverges from recent frames, flush old speaker buffer immediately!
+            if (!_state.value.isEnrolling && rollingPitchHistory.size >= 3 && rollingEmbeddings.size >= 3) {
+                val recentMeanPitch = rollingPitchHistory.takeLast(4).average().toFloat()
+                val recentEmb = averageAndNormalizeEmbeddings(rollingEmbeddings.takeLast(4))
+                val frameVsRecentSim = cosineSimilarity(embedding, recentEmb)
+                val suddenPitchShift = abs(pitchHz - recentMeanPitch) > 36f
+                val suddenTimbreShift = frameVsRecentSim < 0.72f
+                if (suddenPitchShift || suddenTimbreShift) {
+                    rollingPitchHistory.clear()
+                    rollingCentroidHistory.clear()
+                    rollingF1History.clear()
+                    rollingF2History.clear()
+                    rollingEmbeddings.clear()
+                    rollingGenderVotes.clear()
+                }
+            }
+
+            if (rollingPitchHistory.size >= 48) rollingPitchHistory.removeFirst()
+            if (rollingCentroidHistory.size >= 48) rollingCentroidHistory.removeFirst()
+            if (rollingF1History.size >= 48) rollingF1History.removeFirst()
+            if (rollingF2History.size >= 48) rollingF2History.removeFirst()
+            if (rollingEmbeddings.size >= 48) rollingEmbeddings.removeFirst()
+            if (rollingGenderVotes.size >= 9) rollingGenderVotes.removeFirst()
+            if (rollingAntiSpoofScores.size >= 10) rollingAntiSpoofScores.removeFirst()
+            if (rollingRmsHistory.size >= 18) rollingRmsHistory.removeFirst()
 
             rollingPitchHistory.addLast(pitchHz)
             rollingCentroidHistory.addLast(spectralCentroid)
+            rollingF1History.addLast(formants.first)
+            rollingF2History.addLast(formants.second)
             rollingEmbeddings.addLast(embedding)
-            rollingAntiSpoofScores.addLast(frameLivenessScore)
+            if (frameGender.gender != DetectedSpeakerGender.UNKNOWN) {
+                rollingGenderVotes.addLast(frameGender.gender)
+            }
+            rollingAntiSpoofScores.addLast(livenessResult.score)
             rollingRmsHistory.addLast(rms)
 
             avgLiveness = if (rollingAntiSpoofScores.isNotEmpty()) {
                 rollingAntiSpoofScores.average().toInt().coerceIn(5, 99)
-            } else frameLivenessScore
+            } else livenessResult.score
 
             moodEstimate = inferSpeakerMood(
-                recentPitches = rollingPitchHistory.takeLast(14),
-                recentRms = rollingRmsHistory.takeLast(14),
+                recentPitches = rollingPitchHistory.takeLast(12),
+                recentRms = rollingRmsHistory.takeLast(12),
                 centroidHz = spectralCentroid,
                 baselinePitchHz = _state.value.enrolledProfiles
                     .firstOrNull { it.speakerName == _state.value.activeSpeakerName }
@@ -710,35 +943,70 @@ object VoiceBiometricsEngine {
             if (_state.value.isEnrolling) {
                 enrollmentPitches.add(pitchHz)
                 enrollmentCentroids.add(spectralCentroid)
+                enrollmentF1s.add(formants.first)
+                enrollmentF2s.add(formants.second)
                 enrollmentEmbeddings.add(embedding)
+                val stepIdx = _state.value.enrollmentStepIndex.coerceIn(0, 4)
+                enrollmentStepBuckets[stepIdx].add(embedding)
                 collectedEnrollmentFrames = enrollmentEmbeddings.size
             }
         }
 
-        val spoofLimit = if (_state.value.antiSpoofStrictMode) 56 else 40
-        if (avgLiveness < spoofLimit) spoofConsecutiveFrames++ else spoofConsecutiveFrames = 0
-        val suspectedSpoof = spoofConsecutiveFrames >= 4
+        // Strict Recorded / Phone-Speaker Spoof Threshold
+        val spoofLimit = if (_state.value.antiSpoofStrictMode) 60 else 46
+        if (avgLiveness < spoofLimit) spoofConsecutiveFrames++ else spoofConsecutiveFrames = max(0, spoofConsecutiveFrames - 1)
+        val suspectedSpoof = spoofConsecutiveFrames >= 3
         val spoofReason = if (suspectedSpoof) {
-            "সম্ভাব্য রেকর্ডেড বা লাউডস্পিকার অডিও শনাক্ত হয়েছে (Liveness $avgLiveness%)"
+            "রেকর্ডেড বা ফোনের স্পিকারের অডিও ব্লকড (${livenessResult.primaryReasonBn} • Liveness $avgLiveness%)"
         } else ""
 
-        if (suspectedSpoof && now - lastSecurityLogAtMs > 5000L) {
+        if (suspectedSpoof && now - lastSecurityLogAtMs > 4500L) {
             lastSecurityLogAtMs = now
-            appendSecurityLog(context, "SPOOF_WARNING", _state.value.activeSpeakerName, spoofReason, isWarning = true)
+            appendSecurityLog(context, "SPOOF_BLOCKED", _state.value.activeSpeakerName, spoofReason, isWarning = true)
         }
 
-        // If actively enrolling via Guided 3-Sentence Training, update sentence step based on real voiced frames
+        // Active Gemini-Style Word-by-Word Voice Match Progress (only advances on real voice — never on silence!)
         if (_state.value.isEnrolling && collectedEnrollmentFrames > 0) {
-            val targetFrames = if (_state.value.enrollmentIsOwnerBoss) 48 else 28
-            val pct = ((collectedEnrollmentFrames * 100) / targetFrames).coerceIn(8, 99)
-            val stepIdx = when {
-                pct < 34 -> 0
-                pct < 68 -> 1
-                else -> 2
+            val st = _state.value
+            val currentWords = st.currentStepWords
+            var updatedFlags = st.matchedWordFlags
+            var updatedMatchedCount = st.matchedWordCount
+
+            if (!enrollmentStepTransitioning && !st.isStepJustCompleted && currentWords.isNotEmpty()) {
+                enrollmentVoicedFramesThisStep++
+                // Acoustic syllable fallback: if STT hasn't updated for >650ms while user is actively speaking voiced words,
+                // smoothly illuminate the next word white so Voice Match never stalls on offline/slow STT devices.
+                val sttIdleMs = now - lastEnrollmentSttMatchAtMs
+                val acousticWordTarget = (enrollmentVoicedFramesThisStep / 6).coerceAtMost(currentWords.size)
+                if (sttIdleMs > 650L && acousticWordTarget > updatedMatchedCount) {
+                    val mutableFlags = if (updatedFlags.size == currentWords.size) {
+                        updatedFlags.toMutableList()
+                    } else {
+                        MutableList(currentWords.size) { false }
+                    }
+                    for (idx in 0 until acousticWordTarget.coerceAtMost(mutableFlags.size)) {
+                        mutableFlags[idx] = true
+                    }
+                    updatedFlags = mutableFlags
+                    updatedMatchedCount = mutableFlags.count { it }
+                }
             }
-            _state.value = _state.value.copy(
+
+            val totalSteps = st.enrollmentTotalSteps.coerceAtLeast(1)
+            val stepFrac = if (currentWords.isNotEmpty()) {
+                updatedMatchedCount.toFloat() / currentWords.size.toFloat()
+            } else 0f
+            val overallPct = (((st.enrollmentStepIndex + stepFrac) / totalSteps.toFloat()) * 100f)
+                .toInt()
+                .coerceIn(4, 99)
+
+            _state.value = st.copy(
                 currentPitchHz = pitchHz.toInt(),
                 spectralCentroidHz = spectralCentroid.toInt(),
+                formantF1Hz = formants.first.toInt(),
+                formantF2Hz = formants.second.toInt(),
+                detectedGender = frameGender.gender,
+                genderConfidencePercent = frameGender.confidencePercent,
                 liveVoiceRmsLevel = normRms,
                 waveformBars = waveformBars,
                 snrDb = snrDb,
@@ -747,33 +1015,67 @@ object VoiceBiometricsEngine {
                 spoofReasonBn = spoofReason,
                 detectedMood = moodEstimate,
                 isCurrentlySpeaking = true,
-                enrollmentProgressPercent = pct,
-                enrollmentStepIndex = stepIdx,
-                currentCalibrationSentenceBn = BOSS_CALIBRATION_SENTENCES.getOrElse(stepIdx) { BOSS_CALIBRATION_SENTENCES.last() },
-                liveHudBadgeText = "🎙️ কণ্ঠ স্ক্যান চলছে (${_state.value.enrollmentTargetName} • ধাপ ${stepIdx + 1}/৩ • $pct%)"
+                matchedWordFlags = updatedFlags,
+                matchedWordCount = updatedMatchedCount,
+                enrollmentProgressPercent = max(st.enrollmentProgressPercent, overallPct),
+                liveHudBadgeText = "🎙️ ভয়েস ম্যাচ (${st.enrollmentTargetName} • ধাপ ${st.enrollmentStepIndex + 1}/$totalSteps • $overallPct%)"
             )
+
+            if (!enrollmentStepTransitioning && !st.isStepJustCompleted && currentWords.isNotEmpty() && updatedMatchedCount >= currentWords.size) {
+                triggerVoiceMatchStepCompleted(context)
+            }
             return
         }
 
+        // Fast smoothed feature window (6 recent voiced frames -> ~0.3s responsiveness)
         val smoothedPitch: Float
         val smoothedCentroid: Float
+        val smoothedF1: Float
+        val smoothedF2: Float
         val smoothedEmbedding: FloatArray
+        val votedGender: GenderClassificationResult
         synchronized(rollingFrameLock) {
-            val recentPitches = rollingPitchHistory.takeLast(11)
-            val recentCentroids = rollingCentroidHistory.takeLast(11)
-            val recentEmbs = rollingEmbeddings.takeLast(11)
+            val recentPitches = rollingPitchHistory.takeLast(7)
+            val recentCentroids = rollingCentroidHistory.takeLast(7)
+            val recentF1s = rollingF1History.takeLast(7)
+            val recentF2s = rollingF2History.takeLast(7)
+            val recentEmbs = rollingEmbeddings.takeLast(7)
             smoothedPitch = medianFloat(recentPitches)
             smoothedCentroid = recentCentroids.average().toFloat()
+            smoothedF1 = medianFloat(recentF1s)
+            smoothedF2 = medianFloat(recentF2s)
             smoothedEmbedding = averageAndNormalizeEmbeddings(recentEmbs)
+
+            val rawSmoothClass = classifyGenderAndAgeGroupDetailed(
+                pitchHz = smoothedPitch,
+                centroidHz = smoothedCentroid,
+                f1Hz = smoothedF1,
+                f2Hz = smoothedF2,
+                f3Hz = formants.third
+            )
+            val recentVotes = rollingGenderVotes.takeLast(6)
+            val majorityGender = recentVotes
+                .groupingBy { it }
+                .eachCount()
+                .maxByOrNull { it.value }
+                ?.key ?: rawSmoothClass.gender
+            val voteAgreement = if (recentVotes.isNotEmpty()) {
+                (recentVotes.count { it == majorityGender } * 100) / recentVotes.size
+            } else rawSmoothClass.confidencePercent
+            votedGender = rawSmoothClass.copy(
+                gender = majorityGender,
+                confidencePercent = ((rawSmoothClass.confidencePercent * 0.65f) + (voteAgreement * 0.35f)).toInt().coerceIn(52, 99)
+            )
         }
 
-        val acousticGender = classifyGenderAndAgeGroup(smoothedPitch, smoothedCentroid)
         matchSpeakerAgainstProfiles(
             context = context,
             pitchHz = smoothedPitch,
             centroidHz = smoothedCentroid,
+            f1Hz = smoothedF1,
+            f2Hz = smoothedF2,
             liveEmbedding = smoothedEmbedding,
-            acousticGender = acousticGender,
+            genderResult = votedGender,
             normRms = normRms,
             waveformBars = waveformBars,
             snrDb = snrDb,
@@ -785,11 +1087,7 @@ object VoiceBiometricsEngine {
     }
 
     /**
-     * Called whenever a live user speech transcript arrives (from Gemini Live `inputTranscription` or STT).
-     * 1) Learns the current speaker's vocabulary, cadence, and speaking style.
-     * 2) If an unknown speaker introduces themselves (e.g., "আমার নাম সিয়াম", "আমি রাহাত বলছি", "My name is Siam"),
-     *    it AUTOMATICALLY enrolls their voice print + speaking style under their name and syncs to Google Drive!
-     * 3) If Boss reads the calibration keywords/sentences, it strengthens Boss's voice print automatically!
+     * Called on every spoken user transcript (Gemini Live `inputTranscription` or STT).
      */
     fun onUserTranscriptReceived(
         context: Context,
@@ -800,6 +1098,12 @@ object VoiceBiometricsEngine {
         if (clean.length < 2) return
         init(context)
 
+        // If Gemini-Style Voice Match enrollment is active, route live spoken words straight to word-by-word highlighter!
+        if (_state.value.isEnrolling) {
+            processEnrollmentSpokenTranscript(context, clean)
+            return
+        }
+
         val words = clean.split(Regex("\\s+")).map { it.trim() }.filter { it.length >= 2 }
         synchronized(rollingFrameLock) {
             for (w in words) {
@@ -808,12 +1112,13 @@ object VoiceBiometricsEngine {
             }
         }
 
-        // Check if speaker just introduced their name (e.g., "আমার নাম সিয়াম", "আমি রাহাত বলছি", "এই কণ্ঠটা তানভীরের নামে সেভ রাখো")
+        // Auto-enroll self-introduced guest speaker (never auto-enroll if suspected spoof!)
         val introducedName = extractSelfIntroducedOrCommandedName(clean)
-        if (!introducedName.isNullOrBlank()) {
+        if (!introducedName.isNullOrBlank() && !_state.value.isSuspectedSpoof) {
             val isBoss = introducedName.equals("বস", ignoreCase = true) ||
                 introducedName.equals("Boss", ignoreCase = true) ||
-                introducedName.equals("স্যার", ignoreCase = true)
+                introducedName.equals("স্যার", ignoreCase = true) ||
+                introducedName.equals("মালিক", ignoreCase = true)
             val msg = enrollSpeakerFromRecentVoiceBuffer(
                 context = context,
                 speakerName = introducedName,
@@ -824,10 +1129,9 @@ object VoiceBiometricsEngine {
             return
         }
 
-        // Check if user is reading the Boss calibration phrases ("হ্যালো আর্চার, আমি তোমার বস বলছি...")
         val lower = clean.lowercase(Locale.ROOT)
-        if ((lower.contains("আমি তোমার বস") || lower.contains("আমার কণ্ঠস্বর ও কথা বলার ধরন চিনে রাখো")) &&
-            !_state.value.hasOwnerBossProfile
+        if ((lower.contains("আমি তোমার বস") || lower.contains("আমি তোমার মালিক") || lower.contains("আমার আসল কণ্ঠ চিনে রাখো")) &&
+            !_state.value.hasOwnerBossProfile && !_state.value.isSuspectedSpoof
         ) {
             val msg = enrollSpeakerFromRecentVoiceBuffer(
                 context = context,
@@ -839,20 +1143,13 @@ object VoiceBiometricsEngine {
             return
         }
 
-        // Continuous adaptive style & voice learning for the currently recognized speaker
-        if (_state.value.isKnownEnrolledSpeaker && _state.value.activeSpeakerName.isNotBlank()) {
-            adaptActiveSpeakerStyleFromTranscript(context, _state.value.activeSpeakerName, clean)
+        // Continuous adaptive style & vocabulary learning for verified known speaker
+        val st = _state.value
+        if (st.isKnownEnrolledSpeaker && !st.isSuspectedSpoof && st.activeSpeakerName.isNotBlank()) {
+            adaptActiveSpeakerStyleFromTranscript(context, st.activeSpeakerName, clean)
         }
     }
 
-    /**
-     * Extracts a speaker's name when they introduce themselves or when Boss commands to save a voice:
-     * Examples:
-     * - "আমার নাম সিয়াম" / "আমার নাম হলো রাহাত"
-     * - "আমি সিয়াম বলছি" / "আমি মীম কথা বলছি"
-     * - "এই কণ্ঠটা সিয়ামের নামে সেভ রাখো"
-     * - "My name is Tanvir" / "I am Siam speaking"
-     */
     private fun extractSelfIntroducedOrCommandedName(text: String): String? {
         val patterns = listOf(
             Regex("(?:আমার নাম হলো|আমার নাম হচ্ছে|আমার নাম)\\s+([\\u0980-\\u09FFa-zA-Z]{2,18})"),
@@ -861,7 +1158,7 @@ object VoiceBiometricsEngine {
             Regex("(?i)(?:my name is|i am)\\s+([a-zA-Z]{2,18})(?:\\s+speaking|$)")
         )
         val ignoredStopWords = setOf(
-            "বস", "স্যার", "এখন", "কী", "কি", "বলছি", "কথা", "একটা", "তোমার", "আপনার", "ভালো", "আছি", "করছি"
+            "বস", "স্যার", "মালিক", "এখন", "কী", "কি", "বলছি", "কথা", "একটা", "তোমার", "আপনার", "ভালো", "আছি", "করছি"
         )
         for (regex in patterns) {
             val match = regex.find(text) ?: continue
@@ -887,49 +1184,111 @@ object VoiceBiometricsEngine {
         val newWords = transcript.split(Regex("\\s+"))
             .map { it.trim().replace(Regex("[^\\u0980-\\u09FFa-zA-Z0-9]"), "") }
             .filter { it.length >= 3 }
-        val mergedWords = (existing.signatureWords + newWords).distinct().takeLast(18)
+        val mergedWords = (existing.signatureWords + newWords).distinct().takeLast(20)
+        val styleDesc = buildSpeakingStyleSummaryBn(existing.meanPitchHz, existing.speakingCadenceWpm, mergedWords)
 
-        val liveEmbs: List<FloatArray>
-        val livePitches: List<Float>
-        synchronized(rollingFrameLock) {
-            liveEmbs = rollingEmbeddings.takeLast(8)
-            livePitches = rollingPitchHistory.takeLast(8)
-        }
-
-        val blendedEmb = if (liveEmbs.isNotEmpty() && existing.embedding.size == EMBEDDING_DIM) {
-            val recentAvg = averageAndNormalizeEmbeddings(liveEmbs)
-            val blended = FloatArray(EMBEDDING_DIM) { i ->
-                existing.embedding[i] * 0.90f + recentAvg[i] * 0.10f
-            }
-            l2Normalize(blended).toList()
-        } else {
-            existing.embedding
-        }
-
-        val updatedPitch = if (livePitches.isNotEmpty()) {
-            existing.meanPitchHz * 0.88f + medianFloat(livePitches) * 0.12f
-        } else {
-            existing.meanPitchHz
-        }
-
-        val styleDesc = buildSpeakingStyleSummaryBn(updatedPitch, existing.speakingCadenceWpm, mergedWords)
         val updatedProfile = existing.copy(
-            meanPitchHz = updatedPitch,
-            minPitchHz = min(existing.minPitchHz, updatedPitch - 15f),
-            maxPitchHz = max(existing.maxPitchHz, updatedPitch + 15f),
             speakingStyleSummaryBn = styleDesc,
             signatureWords = mergedWords,
             sampleCount = existing.sampleCount + 1,
-            embedding = blendedEmb
+            lastSeenFormatted = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
         )
-
         val mutable = currentList.toMutableList()
         mutable[idx] = updatedProfile
         _state.value = _state.value.copy(enrolledProfiles = mutable)
 
-        // Persist updated adaptive profile every 4 turns so Google Drive stays fresh without spamming
         if (updatedProfile.sampleCount % 4 == 0) {
             saveProfilesToLocalAndSyncTo5TbDrive(context, mutable, updatedProfile)
+        }
+    }
+
+    /**
+     * Auto-Learning Engine: When Boss speaks with high acoustic similarity (>=83%) and verified human liveness (>=74%),
+     * gently refines Boss's closest sub-centroid & pitch envelope so recognition gets smarter over time.
+     */
+    private fun maybeAutoLearnBossProfile(
+        context: Context,
+        bossProfile: EnrolledVoiceProfile,
+        liveEmbedding: FloatArray,
+        pitchHz: Float,
+        f1Hz: Float,
+        f2Hz: Float,
+        similarityPct: Int,
+        livenessScore: Int
+    ) {
+        if (!_state.value.isAutoLearningEnabled) return
+        if (similarityPct < 83 || livenessScore < 74) return
+        val now = System.currentTimeMillis()
+        if (now - lastAutoLearnAtMs < 6500L) return
+        lastAutoLearnAtMs = now
+
+        val currentList = _state.value.enrolledProfiles
+        val idx = currentList.indexOfFirst { it.id == bossProfile.id }
+        if (idx < 0) return
+
+        val existing = currentList[idx]
+        val alpha = 0.06f
+        val updatedMaster = if (existing.embedding.size == EMBEDDING_DIM) {
+            l2Normalize(FloatArray(EMBEDDING_DIM) { k ->
+                existing.embedding[k] * (1f - alpha) + liveEmbedding[k] * alpha
+            }).toList()
+        } else {
+            // Upgrade legacy 16-dim profile gradually into 32-dim on live Boss speech
+            liveEmbedding.toList()
+        }
+
+        val updatedSteps = if (existing.stepEmbeddings.isNotEmpty()) {
+            val stepsCopy = existing.stepEmbeddings.toMutableList()
+            var bestStepIdx = 0
+            var bestStepSim = -1f
+            stepsCopy.forEachIndexed { sIdx, vec ->
+                if (vec.size == EMBEDDING_DIM) {
+                    val s = cosineSimilarity(liveEmbedding, vec.toFloatArray())
+                    if (s > bestStepSim) {
+                        bestStepSim = s
+                        bestStepIdx = sIdx
+                    }
+                }
+            }
+            val targetVec = stepsCopy[bestStepIdx]
+            if (targetVec.size == EMBEDDING_DIM) {
+                stepsCopy[bestStepIdx] = l2Normalize(FloatArray(EMBEDDING_DIM) { k ->
+                    targetVec[k] * (1f - alpha) + liveEmbedding[k] * alpha
+                }).toList()
+            }
+            stepsCopy
+        } else {
+            listOf(updatedMaster)
+        }
+
+        val newMeanPitch = existing.meanPitchHz * 0.94f + pitchHz * 0.06f
+        val newF1 = existing.formantF1Hz * 0.94f + f1Hz * 0.06f
+        val newF2 = existing.formantF2Hz * 0.94f + f2Hz * 0.06f
+        val newLearnCount = existing.autoLearnUpdates + 1
+        val nowStr = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+
+        val upgraded = existing.copy(
+            meanPitchHz = newMeanPitch,
+            minPitchHz = min(existing.minPitchHz, pitchHz).coerceAtLeast(newMeanPitch - 45f),
+            maxPitchHz = max(existing.maxPitchHz, pitchHz).coerceAtMost(newMeanPitch + 55f),
+            formantF1Hz = newF1,
+            formantF2Hz = newF2,
+            embedding = updatedMaster,
+            stepEmbeddings = updatedSteps,
+            autoLearnUpdates = newLearnCount,
+            sampleCount = existing.sampleCount + 1,
+            lastSeenFormatted = nowStr
+        )
+
+        val mutable = currentList.toMutableList()
+        mutable[idx] = upgraded
+        _state.value = _state.value.copy(
+            enrolledProfiles = mutable,
+            bossAutoLearnCount = newLearnCount
+        )
+
+        if (newLearnCount % 3 == 0) {
+            saveProfilesToLocalAndSyncTo5TbDrive(context, mutable, upgraded)
         }
     }
 
@@ -941,7 +1300,7 @@ object VoiceBiometricsEngine {
         val toneDesc = when {
             meanPitchHz < 130f -> "গম্ভীর ও ভরাট কণ্ঠ"
             meanPitchHz < 170f -> "স্পষ্ট ও ভারসাম্যপূর্ণ কণ্ঠ"
-            meanPitchHz < 245f -> "উজ্জ্বল ও সুরেলা কণ্ঠ"
+            meanPitchHz < 250f -> "উজ্জ্বল ও সুরেলা কণ্ঠ"
             else -> "চঞ্চল ও উচ্চ-পিচ কণ্ঠ"
         }
         val speedDesc = when {
@@ -949,16 +1308,16 @@ object VoiceBiometricsEngine {
             cadenceWpm < 95 -> "ধীরস্থির বাচনভঙ্গি"
             else -> "স্বাভাবিক গতির বাচনভঙ্গি"
         }
-        val sampleWords = if (words.isNotEmpty()) " • ব্যবহৃত শব্দ: ${words.takeLast(5).joinToString(", ")}" else ""
+        val sampleWords = if (words.isNotEmpty()) " • শব্দ: ${words.takeLast(4).joinToString(", ")}" else ""
         return "$toneDesc ($speedDesc$sampleWords)"
     }
 
     /**
-     * YIN / Normalized Difference Autocorrelation Pitch Estimator for 16kHz speech (`72 Hz` .. `420 Hz`).
+     * Improved YIN Fundamental Pitch Estimator (`72 Hz` .. `440 Hz`) with sub-harmonic / octave-jump guard.
      */
     private fun estimateFundamentalPitchYinHz(samples: FloatArray, sampleRate: Int): Float {
         val n = min(samples.size, 800)
-        val minLag = sampleRate / 420
+        val minLag = sampleRate / 440
         val maxLag = min(sampleRate / 72, n / 2)
         if (maxLag <= minLag + 4) return 0f
 
@@ -985,7 +1344,7 @@ object VoiceBiometricsEngine {
         }
 
         var bestTau = -1
-        val threshold = 0.24f
+        val threshold = 0.22f
         var tau = minLag
         while (tau <= maxLag) {
             if (cmndf[tau] < threshold) {
@@ -1006,7 +1365,13 @@ object VoiceBiometricsEngine {
                     bestTau = t
                 }
             }
-            if (minVal > 0.56f) return 0f
+            if (minVal > 0.52f) return 0f
+        }
+
+        // Octave-error guard: check if half-lag (double frequency) is nearly as deep -> prevents male/female octave confusion
+        val halfLag = bestTau / 2
+        if (halfLag in (minLag + 2) until maxLag && cmndf[halfLag] < cmndf[bestTau] + 0.08f && cmndf[halfLag] < 0.28f) {
+            bestTau = halfLag
         }
 
         val exactTau = if (bestTau in (minLag + 1) until maxLag) {
@@ -1022,6 +1387,36 @@ object VoiceBiometricsEngine {
         return if (exactTau > 0f) sampleRate.toFloat() / exactTau else 0f
     }
 
+    /**
+     * Estimates Vocal Tract Formants F1 (260-900Hz), F2 (900-2600Hz), and F3 (2200-3700Hz)
+     * via dense spectral energy peak-picking. Shorter vocal tracts (Female/Child) have distinctly higher F1/F2/F3!
+     */
+    private fun estimateVocalTractFormants(cleanSamples: FloatArray, sampleRate: Int): Triple<Float, Float, Float> {
+        val n = min(cleanSamples.size, 512)
+        if (n < 128) return Triple(480f, 1500f, 2550f)
+
+        val f1Probes = floatArrayOf(280f, 360f, 440f, 520f, 610f, 710f, 820f)
+        val f2Probes = floatArrayOf(960f, 1140f, 1340f, 1560f, 1800f, 2060f, 2340f, 2620f)
+        val f3Probes = floatArrayOf(2250f, 2520f, 2820f, 3150f, 3500f)
+
+        fun weightedPeak(probes: FloatArray, fallback: Float): Float {
+            var wSum = 0.0
+            var eSum = 0.0
+            for (freq in probes) {
+                val e = goertzelBandEnergy(cleanSamples, n, freq, sampleRate)
+                val boosted = e * e // emphasize formant resonance peaks
+                wSum += freq * boosted
+                eSum += boosted
+            }
+            return if (eSum > 1e-6) (wSum / eSum).toFloat() else fallback
+        }
+
+        val f1 = weightedPeak(f1Probes, 480f)
+        val f2 = weightedPeak(f2Probes, 1500f)
+        val f3 = weightedPeak(f3Probes, 2600f)
+        return Triple(f1, f2, f3)
+    }
+
     private fun computeSpectralCentroidHz(samples: FloatArray, sampleRate: Int): Float {
         val n = min(samples.size, 512)
         if (n < 64) return 1400f
@@ -1033,7 +1428,7 @@ object VoiceBiometricsEngine {
         }
         val zcrHz = (zeroCrossings.toFloat() * sampleRate) / (2f * n)
 
-        val probeFreqs = floatArrayOf(180f, 340f, 560f, 880f, 1350f, 1950f, 2750f, 3650f)
+        val probeFreqs = floatArrayOf(180f, 340f, 560f, 880f, 1350f, 1950f, 2750f, 3650f, 4600f)
         var weightedFreqSum = 0.0
         var energySum = 0.0
         for (freq in probeFreqs) {
@@ -1042,47 +1437,67 @@ object VoiceBiometricsEngine {
             energySum += e
         }
         val bandCentroid = if (energySum > 1e-3) (weightedFreqSum / energySum).toFloat() else 1400f
-        return (bandCentroid * 0.72f + zcrHz * 0.28f).coerceIn(300f, 4200f)
+        return (bandCentroid * 0.74f + zcrHz * 0.26f).coerceIn(300f, 4600f)
     }
 
-    private fun extractNormalizedVocalTimbreEmbedding(
-        samples: FloatArray,
+    /**
+     * Deep 32-Dimensional Acoustic Voiceprint:
+     * - [0..15]: 16 Log-Mel Filterbank Energies (120Hz .. 4850Hz)
+     * - [16..25]: 10 DCT-II MFCC Cepstral Coefficients (vocal tract fingerprint invariant to mic loudness)
+     * - [26]: Normalized Pitch F0
+     * - [27]: Normalized Formant F1
+     * - [28]: Normalized Formant F2
+     * - [29]: Normalized Formant F3
+     * - [30]: Spectral Tilt / Glottal Slope (High vs Low energy ratio)
+     * - [31]: Crest Factor (Vocal Harmonic Sharpness)
+     */
+    private fun extractDeep32DimVoiceprint(
+        rawSamples: FloatArray,
+        cleanSamples: FloatArray,
         sampleRate: Int,
         pitchHz: Float,
-        centroidHz: Float
+        centroidHz: Float,
+        f1Hz: Float,
+        f2Hz: Float,
+        f3Hz: Float,
+        crestFactor: Float
     ): FloatArray {
-        val n = min(samples.size, 512)
-        val bandCentersHz = floatArrayOf(
-            130f, 210f, 310f, 440f, 610f, 830f,
-            1120f, 1480f, 1920f, 2480f, 3180f, 4050f
-        )
+        val n = min(cleanSamples.size, 512)
         val vec = FloatArray(EMBEDDING_DIM)
-        var lowBandEnergy = 1e-3f
-        var highBandEnergy = 1e-3f
-        for (b in bandCentersHz.indices) {
-            val energy = goertzelBandEnergy(samples, n, bandCentersHz[b], sampleRate)
-            vec[b] = ln(1f + energy).toFloat()
-            if (b < 5) lowBandEnergy += energy else highBandEnergy += energy
-        }
-        vec[12] = ((pitchHz - 80f) / 280f).coerceIn(0f, 1.5f) * 3.2f
-        vec[13] = ((centroidHz - 400f) / 3000f).coerceIn(0f, 1.5f) * 2.6f
-        vec[14] = ln(1f + (highBandEnergy / lowBandEnergy)).coerceIn(0f, 3f)
+        val logMel = FloatArray(16)
+        var lowEnergy = 1e-3f
+        var highEnergy = 1e-3f
 
-        var maxAbs = 1f
-        var sumSq = 0f
-        for (i in 0 until n) {
-            val a = abs(samples[i])
-            if (a > maxAbs) maxAbs = a
-            sumSq += a * a
+        for (b in MEL_BAND_CENTERS_HZ.indices) {
+            val e = goertzelBandEnergy(cleanSamples, n, MEL_BAND_CENTERS_HZ[b], sampleRate)
+            val lm = ln(1f + e * 1.4f).toFloat()
+            logMel[b] = lm
+            vec[b] = lm
+            if (b < 6) lowEnergy += e else highEnergy += e
         }
-        val rms = sqrt(sumSq / n.coerceAtLeast(1)).coerceAtLeast(1f)
-        vec[15] = (maxAbs / rms).coerceIn(1f, 8f) * 0.45f
+
+        // Mean-normalize log-Mel before DCT for channel/loudness invariance (CMVN)
+        val meanLm = logMel.average().toFloat()
+        for (c in 1..10) {
+            var sum = 0.0
+            for (m in 0 until 16) {
+                sum += (logMel[m] - meanLm) * cos(PI * c * (m + 0.5) / 16.0)
+            }
+            vec[15 + c] = (sum * 0.42).toFloat()
+        }
+
+        vec[26] = ((pitchHz - 75f) / 300f).coerceIn(0f, 1.5f) * 3.4f
+        vec[27] = ((f1Hz - 250f) / 700f).coerceIn(0f, 1.5f) * 2.1f
+        vec[28] = ((f2Hz - 900f) / 1800f).coerceIn(0f, 1.5f) * 2.4f
+        vec[29] = ((f3Hz - 2100f) / 1600f).coerceIn(0f, 1.5f) * 1.8f
+        vec[30] = ln(1f + (highEnergy / lowEnergy)).coerceIn(0f, 3.2f) * 1.2f
+        vec[31] = (crestFactor / 6f).coerceIn(0.15f, 1.8f) * 0.9f
 
         return l2Normalize(vec)
     }
 
     private fun goertzelBandEnergy(samples: FloatArray, length: Int, targetFreqHz: Float, sampleRate: Int): Float {
-        val k = ((length * targetFreqHz) / sampleRate).toInt()
+        val k = ((length * targetFreqHz) / sampleRate).toInt().coerceAtLeast(1)
         val omega = (2.0 * PI * k) / length
         val coeff = (2.0 * cos(omega)).toFloat()
         var q0: Float
@@ -1091,7 +1506,9 @@ object VoiceBiometricsEngine {
         val step = 2
         var i = 0
         while (i < length) {
-            q0 = coeff * q1 - q2 + (samples[i] / 16384f)
+            // Simple Hann-like windowing weight for cleaner sidelobe rejection
+            val w = 0.5f - 0.5f * cos((2.0 * PI * i) / length).toFloat()
+            q0 = coeff * q1 - q2 + ((samples[i] * w) / 16384f)
             q2 = q1
             q1 = q0
             i += step
@@ -1100,13 +1517,169 @@ object VoiceBiometricsEngine {
         return max(0f, power)
     }
 
-    private fun classifyGenderAndAgeGroup(pitchHz: Float, centroidHz: Float): DetectedSpeakerGender {
-        return when {
-            pitchHz >= 278f || (pitchHz >= 258f && centroidHz >= 2150f) -> DetectedSpeakerGender.CHILD
-            pitchHz >= 172f || (pitchHz in 160f..172f && centroidHz >= 1780f) -> DetectedSpeakerGender.FEMALE
-            pitchHz in 72f..171f -> DetectedSpeakerGender.MALE
-            else -> DetectedSpeakerGender.UNKNOWN
+    /**
+     * Deep Multi-Factor Male / Female / Child Acoustic Classifier:
+     * Uses F0 pitch + Vocal Tract Formants (F1/F2/F3) + Spectral Centroid so overlap pitches (155-185Hz)
+     * are accurately resolved by anatomical vocal tract resonance!
+     */
+    private fun classifyGenderAndAgeGroupDetailed(
+        pitchHz: Float,
+        centroidHz: Float,
+        f1Hz: Float,
+        f2Hz: Float,
+        f3Hz: Float
+    ): GenderClassificationResult {
+        if (pitchHz !in 72f..440f) {
+            return GenderClassificationResult(DetectedSpeakerGender.UNKNOWN, 0, 0f, 0f, 0f)
         }
+
+        // 1. Pitch F0 Likelihoods
+        var maleScore = when {
+            pitchHz <= 148f -> 1.00f
+            pitchHz <= 165f -> 0.72f
+            pitchHz <= 182f -> 0.34f
+            pitchHz <= 200f -> 0.12f
+            else -> 0.02f
+        } * 0.50f
+
+        var femaleScore = when {
+            pitchHz in 182f..258f -> 1.00f
+            pitchHz in 164f..182f -> 0.72f
+            pitchHz in 258f..288f -> 0.58f
+            pitchHz in 148f..164f -> 0.28f
+            else -> 0.08f
+        } * 0.50f
+
+        var childScore = when {
+            pitchHz >= 278f -> 1.00f
+            pitchHz >= 252f -> 0.70f
+            pitchHz >= 230f -> 0.30f
+            else -> 0.02f
+        } * 0.50f
+
+        // 2. Vocal Tract Formants F1 / F2 / F3 (Anatomical vocal tract length separator)
+        val formantIndex = (f1Hz / 500f) * 0.35f + (f2Hz / 1600f) * 0.45f + (f3Hz / 2700f) * 0.20f
+        maleScore += when {
+            formantIndex < 0.94f -> 1.0f
+            formantIndex < 1.04f -> 0.55f
+            else -> 0.12f
+        } * 0.34f
+
+        femaleScore += when {
+            formantIndex in 1.00f..1.24f -> 1.0f
+            formantIndex in 0.92f..1.00f -> 0.55f
+            formantIndex > 1.24f -> 0.50f
+            else -> 0.15f
+        } * 0.34f
+
+        childScore += when {
+            formantIndex >= 1.22f && f2Hz >= 1950f -> 1.0f
+            formantIndex >= 1.12f -> 0.55f
+            else -> 0.08f
+        } * 0.34f
+
+        // 3. Spectral Centroid & Brightness
+        maleScore += (if (centroidHz < 1550f) 0.95f else if (centroidHz < 1850f) 0.48f else 0.15f) * 0.16f
+        femaleScore += (if (centroidHz in 1600f..2500f) 0.95f else if (centroidHz >= 1400f) 0.55f else 0.18f) * 0.16f
+        childScore += (if (centroidHz >= 2250f) 1.0f else if (centroidHz >= 1950f) 0.52f else 0.10f) * 0.16f
+
+        val total = (maleScore + femaleScore + childScore).coerceAtLeast(0.001f)
+        val bestPair = listOf(
+            DetectedSpeakerGender.MALE to maleScore,
+            DetectedSpeakerGender.FEMALE to femaleScore,
+            DetectedSpeakerGender.CHILD to childScore
+        ).maxByOrNull { it.second } ?: (DetectedSpeakerGender.UNKNOWN to 0f)
+
+        val conf = ((bestPair.second / total) * 100f).toInt().coerceIn(48, 99)
+        return GenderClassificationResult(
+            gender = bestPair.first,
+            confidencePercent = conf,
+            maleScore = maleScore,
+            femaleScore = femaleScore,
+            childScore = childScore
+        )
+    }
+
+    /**
+     * 6-Factor Recorded / Phone Speaker Anti-Spoofing Liveness Analyzer:
+     * Detects phone/laptop loudspeaker playback and recorded audio loops.
+     */
+    private fun estimateDeepAcousticLiveness(
+        rawSamples: FloatArray,
+        cleanSamples: FloatArray,
+        sampleRate: Int,
+        clipFraction: Float,
+        crestFactor: Float
+    ): LivenessAnalysisResult {
+        val n = min(rawSamples.size, 512)
+        if (n < 128) return LivenessAnalysisResult(92, "")
+
+        val subBass = goertzelBandEnergy(rawSamples, n, 110f, sampleRate) +
+            goertzelBandEnergy(rawSamples, n, 155f, sampleRate) +
+            goertzelBandEnergy(rawSamples, n, 200f, sampleRate)
+        val midBox = goertzelBandEnergy(rawSamples, n, 920f, sampleRate) +
+            goertzelBandEnergy(rawSamples, n, 1380f, sampleRate) +
+            goertzelBandEnergy(rawSamples, n, 1880f, sampleRate)
+        val hiAir = goertzelBandEnergy(cleanSamples, n, 3900f, sampleRate) +
+            goertzelBandEnergy(cleanSamples, n, 4950f, sampleRate) +
+            goertzelBandEnergy(cleanSamples, n, 5900f, sampleRate)
+        val total = (subBass + midBox + hiAir).coerceAtLeast(1e-3f)
+
+        val subRatio = subBass / total
+        val midRatio = midBox / total
+        val airRatio = hiAir / total
+
+        var score = 96
+        var reason = ""
+
+        // 1. Phone speaker boxy midrange spike + missing chest sub-bass
+        if (midRatio > 0.74f && subRatio < 0.06f) {
+            score -= 32
+            reason = "স্পিকার বক্স রেজোন্যান্স ও লো-বেস কাটঅফ"
+        } else if (midRatio > 0.68f && subRatio < 0.09f) {
+            score -= 18
+            if (reason.isBlank()) reason = "স্পিকার প্লেব্যাক টোন"
+        }
+
+        // 2. High-frequency codec / phone speaker roll-off (>4kHz missing)
+        if (airRatio < 0.009f) {
+            score -= 18
+            if (reason.isBlank()) reason = "কম্প্রেসড রেকর্ডিং ফ্রিকোয়েন্সি কাট"
+        }
+
+        // 3. Speaker clipping / hard distortion
+        if (clipFraction > 0.012f) {
+            score -= ((clipFraction * 720f).toInt().coerceAtMost(38))
+            if (reason.isBlank()) reason = "লাউডস্পিকার ডিস্টরশন/ক্লিপিং"
+        }
+
+        // 4. Over-compressed dynamic range (typical of phone speakers / AGC recordings)
+        if (crestFactor < 2.05f) {
+            score -= 16
+            if (reason.isBlank()) reason = "রেকর্ডেড অডিও কম্প্রেশন"
+        }
+
+        // 5. Micro-pitch jitter naturalness across recent voiced frames
+        val jitterAdjust = synchronized(rollingFrameLock) {
+            val recent = rollingPitchHistory.takeLast(8)
+            if (recent.size >= 5) {
+                val mean = recent.average().toFloat().coerceAtLeast(70f)
+                val diffs = (1 until recent.size).map { abs(recent[it] - recent[it - 1]) / mean }.average().toFloat()
+                when {
+                    diffs < 0.0028f -> {
+                        if (reason.isBlank()) reason = "যান্ত্রিক/লুপড ভয়েস সিগন্যাল"
+                        -24
+                    }
+                    diffs in 0.006f..0.15f -> 4
+                    else -> 0
+                }
+            } else 0
+        }
+
+        return LivenessAnalysisResult(
+            score = (score + jitterAdjust).coerceIn(8, 99),
+            primaryReasonBn = reason.ifBlank { "সম্ভাব্য রেকর্ডেড অডিও" }
+        )
     }
 
     fun updateFromGeminiLivePerception(
@@ -1117,26 +1690,59 @@ object VoiceBiometricsEngine {
         val curr = _state.value
         val updatedGender = if (parsedGender != DetectedSpeakerGender.UNKNOWN) parsedGender else curr.detectedGender
         val updatedName = speakerNameHint?.trim()?.takeIf { it.isNotBlank() } ?: curr.activeSpeakerName
+        val address = computeRecommendedBanglaAddress(
+            isOwnerBossVerified = curr.isOwnerBossVerified,
+            isKnownSpeaker = curr.isKnownEnrolledSpeaker,
+            speakerName = updatedName,
+            gender = updatedGender,
+            isSuspectedSpoof = curr.isSuspectedSpoof
+        )
         _state.value = curr.copy(
             detectedGender = updatedGender,
             activeSpeakerName = updatedName,
+            recommendedBanglaAddress = address,
             liveHudBadgeText = buildHudBadgeText(
                 speakerName = updatedName,
                 gender = updatedGender,
                 isOwnerVerified = curr.isOwnerBossVerified,
                 isKnownSpeaker = curr.isKnownEnrolledSpeaker,
                 hasBossProfile = curr.hasOwnerBossProfile,
-                similarityPct = curr.similarityScorePercent
+                similarityPct = curr.similarityScorePercent,
+                isSuspectedSpoof = curr.isSuspectedSpoof,
+                address = address
             )
         )
+    }
+
+    private fun computeRecommendedBanglaAddress(
+        isOwnerBossVerified: Boolean,
+        isKnownSpeaker: Boolean,
+        speakerName: String,
+        gender: DetectedSpeakerGender,
+        isSuspectedSpoof: Boolean
+    ): String {
+        if (isSuspectedSpoof) return "সতর্কতা (ব্লকড)"
+        if (isOwnerBossVerified) return "স্যার"
+        val cleanName = speakerName
+            .replace(Regex("\\(.*?\\)"), "")
+            .replace("নতুন বক্তা", "")
+            .trim()
+        return when (gender) {
+            DetectedSpeakerGender.FEMALE -> if (isKnownSpeaker && cleanName.isNotBlank()) "$cleanName আপু" else "আপু"
+            DetectedSpeakerGender.MALE -> if (isKnownSpeaker && cleanName.isNotBlank()) "$cleanName ভাইয়া" else "ভাইয়া"
+            DetectedSpeakerGender.CHILD -> if (isKnownSpeaker && cleanName.isNotBlank()) "$cleanName বাবু" else "বাবু"
+            DetectedSpeakerGender.UNKNOWN -> if (isKnownSpeaker && cleanName.isNotBlank()) cleanName else "আপনি"
+        }
     }
 
     private fun matchSpeakerAgainstProfiles(
         context: Context,
         pitchHz: Float,
         centroidHz: Float,
+        f1Hz: Float,
+        f2Hz: Float,
         liveEmbedding: FloatArray,
-        acousticGender: DetectedSpeakerGender,
+        genderResult: GenderClassificationResult,
         normRms: Float,
         waveformBars: List<Float>,
         snrDb: Int,
@@ -1148,10 +1754,51 @@ object VoiceBiometricsEngine {
         val current = _state.value
         val profiles = current.enrolledProfiles
         val hasBoss = profiles.any { it.isOwnerBoss }
+        val acousticGender = genderResult.gender
+
+        // If Spoof/Recorded phone speaker is detected -> IMMEDIATELY alert & block Owner verification!
+        if (suspectedSpoof) {
+            val address = "সতর্কতা (ব্লকড)"
+            val badge = "🚫 রেকর্ডেড / স্পিকার অডিও ব্লকড (Liveness $livenessScore%)"
+            val nextState = current.copy(
+                activeSpeakerName = "রেকর্ডেড/স্পিকার কণ্ঠ",
+                activeSpeakerRole = SpeakerRole.GUEST_FRIEND,
+                isOwnerBossVerified = false,
+                isKnownEnrolledSpeaker = false,
+                isWaitingForNewSpeakerName = false,
+                hasOwnerBossProfile = hasBoss,
+                detectedGender = acousticGender,
+                genderConfidencePercent = genderResult.confidencePercent,
+                recommendedBanglaAddress = address,
+                currentPitchHz = pitchHz.toInt(),
+                spectralCentroidHz = centroidHz.toInt(),
+                formantF1Hz = f1Hz.toInt(),
+                formantF2Hz = f2Hz.toInt(),
+                similarityScorePercent = 0,
+                liveVoiceRmsLevel = normRms,
+                waveformBars = waveformBars,
+                snrDb = snrDb,
+                antiSpoofLivenessScore = livenessScore,
+                isSuspectedSpoof = true,
+                spoofReasonBn = spoofReason,
+                lastSecurityGateEventBn = "🛡️ $spoofReason",
+                detectedMood = mood,
+                isCurrentlySpeaking = true,
+                liveHudBadgeText = badge
+            )
+            _state.value = nextState
+            notifyLiveSpeakerChangedIfNeeded(nextState)
+            return
+        }
 
         if (profiles.isEmpty()) {
-            val badge = "🎙️ কণ্ঠ শনাক্ত: ${acousticGender.labelBn} (${acousticGender.labelEn} • ${pitchHz.toInt()}Hz) • ভয়েস ট্রেনিং করুন"
-            _state.value = current.copy(
+            val address = when (acousticGender) {
+                DetectedSpeakerGender.FEMALE -> "আপু"
+                DetectedSpeakerGender.CHILD -> "বাবু"
+                else -> "স্যার"
+            }
+            val badge = "🎙️ কণ্ঠ: ${acousticGender.labelBn} (${genderResult.confidencePercent}% • ${pitchHz.toInt()}Hz) • ৫-ধাপ স্ক্যান করুন"
+            val nextState = current.copy(
                 activeSpeakerName = "বস (${acousticGender.labelBn})",
                 activeSpeakerRole = SpeakerRole.OWNER_BOSS,
                 isOwnerBossVerified = true,
@@ -1159,19 +1806,25 @@ object VoiceBiometricsEngine {
                 isWaitingForNewSpeakerName = false,
                 hasOwnerBossProfile = false,
                 detectedGender = acousticGender,
+                genderConfidencePercent = genderResult.confidencePercent,
+                recommendedBanglaAddress = address,
                 currentPitchHz = pitchHz.toInt(),
                 spectralCentroidHz = centroidHz.toInt(),
+                formantF1Hz = f1Hz.toInt(),
+                formantF2Hz = f2Hz.toInt(),
                 similarityScorePercent = 0,
                 liveVoiceRmsLevel = normRms,
                 waveformBars = waveformBars,
                 snrDb = snrDb,
                 antiSpoofLivenessScore = livenessScore,
-                isSuspectedSpoof = suspectedSpoof,
-                spoofReasonBn = spoofReason,
+                isSuspectedSpoof = false,
+                spoofReasonBn = "",
                 detectedMood = mood,
                 isCurrentlySpeaking = true,
                 liveHudBadgeText = badge
             )
+            _state.value = nextState
+            notifyLiveSpeakerChangedIfNeeded(nextState)
             return
         }
 
@@ -1179,13 +1832,35 @@ object VoiceBiometricsEngine {
         var bestScore = -1f
 
         for (profile in profiles) {
-            val cosSim = cosineSimilarity(liveEmbedding, profile.embedding.toFloatArray())
+            val masterSim = cosineSimilarityFlexible(liveEmbedding, profile.embedding.toFloatArray())
+            // Multi-Centroid Matching across all 5 vocal-mode step sub-embeddings!
+            val bestStepSim = if (profile.stepEmbeddings.isNotEmpty()) {
+                profile.stepEmbeddings.maxOf { stepVec ->
+                    cosineSimilarityFlexible(liveEmbedding, stepVec.toFloatArray())
+                }
+            } else masterSim
+
+            val embeddingSim = max(masterSim, bestStepSim * 0.65f + masterSim * 0.35f)
             val pitchDiff = abs(pitchHz - profile.meanPitchHz)
-            // Check if pitch falls inside the speaker's natural min..max pitch envelope
-            val withinPitchEnvelope = pitchHz in (profile.minPitchHz - 18f)..(profile.maxPitchHz + 18f)
-            val pitchBonus = if (withinPitchEnvelope) 0.06f else 0f
-            val pitchPenalty = (pitchDiff / 110f).coerceIn(0f, 0.28f)
-            val combinedScore = (cosSim * 0.82f + (1f - pitchPenalty) * 0.18f + pitchBonus).coerceIn(0f, 1f)
+            val withinPitchEnvelope = pitchHz in (profile.minPitchHz - 16f)..(profile.maxPitchHz + 16f)
+            val pitchBonus = if (withinPitchEnvelope) 0.05f else 0f
+            val pitchPenalty = (pitchDiff / 105f).coerceIn(0f, 0.34f)
+
+            // Vocal tract formant distance penalty (separates similar-pitch speakers)
+            val formantDiff = (abs(f1Hz - profile.formantF1Hz) / 380f) + (abs(f2Hz - profile.formantF2Hz) / 850f)
+            val formantPenalty = (formantDiff * 0.08f).coerceIn(0f, 0.16f)
+
+            // Cross-gender guard: a confident Female/Child voice must not falsely match a Male Boss (or vice versa)
+            val crossGenderPenalty = if (
+                profile.gender != DetectedSpeakerGender.UNKNOWN &&
+                acousticGender != DetectedSpeakerGender.UNKNOWN &&
+                profile.gender != acousticGender &&
+                genderResult.confidencePercent >= 68
+            ) 0.24f else 0f
+
+            val combinedScore = (embeddingSim * 0.78f + (1f - pitchPenalty) * 0.22f + pitchBonus - formantPenalty - crossGenderPenalty)
+                .coerceIn(0f, 1f)
+
             if (combinedScore > bestScore) {
                 bestScore = combinedScore
                 bestProfile = profile
@@ -1193,25 +1868,45 @@ object VoiceBiometricsEngine {
         }
 
         val simPct = (bestScore * 100f).toInt().coerceIn(0, 99)
-        // Balanced threshold so Boss's natural voice variations (soft/loud/fast) are always recognized smoothly
-        val matchedThreshold = if (bestProfile?.isOwnerBoss == true) 0.72f else 0.75f
+        val matchedThreshold = if (bestProfile?.isOwnerBoss == true) 0.74f else 0.76f
 
         if (bestProfile != null && bestScore >= matchedThreshold) {
             unknownSpeakerConsecutiveFrames = 0
-            val isBoss = bestProfile.isOwnerBoss && !suspectedSpoof
+            val isBoss = bestProfile.isOwnerBoss
             if (isBoss) {
                 lastVerifiedBossAtMs = System.currentTimeMillis()
+                // Continuous Auto-Learning refinement for Boss!
+                maybeAutoLearnBossProfile(
+                    context = context,
+                    bossProfile = bestProfile,
+                    liveEmbedding = liveEmbedding,
+                    pitchHz = pitchHz,
+                    f1Hz = f1Hz,
+                    f2Hz = f2Hz,
+                    similarityPct = simPct,
+                    livenessScore = livenessScore
+                )
             }
             val effectiveGender = bestProfile.gender.takeIf { it != DetectedSpeakerGender.UNKNOWN } ?: acousticGender
+            val address = computeRecommendedBanglaAddress(
+                isOwnerBossVerified = isBoss,
+                isKnownSpeaker = true,
+                speakerName = bestProfile.speakerName,
+                gender = effectiveGender,
+                isSuspectedSpoof = false
+            )
             val badge = buildHudBadgeText(
                 speakerName = bestProfile.speakerName,
                 gender = effectiveGender,
                 isOwnerVerified = isBoss,
                 isKnownSpeaker = true,
                 hasBossProfile = hasBoss,
-                similarityPct = simPct
+                similarityPct = simPct,
+                isSuspectedSpoof = false,
+                address = address
             )
-            _state.value = current.copy(
+            val switched = !current.activeSpeakerName.equals(bestProfile.speakerName, ignoreCase = true)
+            val nextState = current.copy(
                 activeSpeakerName = bestProfile.speakerName,
                 activeSpeakerRole = bestProfile.role,
                 isOwnerBossVerified = isBoss,
@@ -1219,37 +1914,50 @@ object VoiceBiometricsEngine {
                 isWaitingForNewSpeakerName = false,
                 hasOwnerBossProfile = hasBoss,
                 detectedGender = effectiveGender,
+                genderConfidencePercent = genderResult.confidencePercent,
+                recommendedBanglaAddress = address,
                 currentPitchHz = pitchHz.toInt(),
                 spectralCentroidHz = centroidHz.toInt(),
+                formantF1Hz = f1Hz.toInt(),
+                formantF2Hz = f2Hz.toInt(),
                 similarityScorePercent = simPct,
                 liveVoiceRmsLevel = normRms,
                 waveformBars = waveformBars,
                 snrDb = snrDb,
                 antiSpoofLivenessScore = livenessScore,
-                isSuspectedSpoof = suspectedSpoof,
-                spoofReasonBn = spoofReason,
+                isSuspectedSpoof = false,
+                spoofReasonBn = "",
+                speakerSwitchCount = if (switched) current.speakerSwitchCount + 1 else current.speakerSwitchCount,
                 detectedMood = mood,
                 isCurrentlySpeaking = true,
                 liveHudBadgeText = badge
             )
+            _state.value = nextState
+            notifyLiveSpeakerChangedIfNeeded(nextState)
         } else {
+            // Short natural-word grace ONLY if same gender & close pitch (never blocks rapid switch to a girl/boy/child!)
             val bossProfile = profiles.firstOrNull { it.isOwnerBoss }
+            val sameGenderAsBoss = bossProfile != null && (bossProfile.gender == acousticGender || genderResult.confidencePercent < 65)
             val withinBossGrace = bossProfile != null &&
-                !suspectedSpoof &&
-                (System.currentTimeMillis() - lastVerifiedBossAtMs < 4500L) &&
-                abs(pitchHz - bossProfile.meanPitchHz) < 48f
+                sameGenderAsBoss &&
+                (System.currentTimeMillis() - lastVerifiedBossAtMs < 1800L) &&
+                abs(pitchHz - bossProfile.meanPitchHz) < 34f &&
+                bestScore >= 0.64f
 
             if (withinBossGrace && bossProfile != null) {
                 unknownSpeakerConsecutiveFrames = 0
+                val address = "স্যার"
                 val badge = buildHudBadgeText(
                     speakerName = bossProfile.speakerName,
                     gender = bossProfile.gender,
                     isOwnerVerified = true,
                     isKnownSpeaker = true,
                     hasBossProfile = hasBoss,
-                    similarityPct = max(simPct, 84)
+                    similarityPct = max(simPct, 82),
+                    isSuspectedSpoof = false,
+                    address = address
                 )
-                _state.value = current.copy(
+                val nextState = current.copy(
                     activeSpeakerName = bossProfile.speakerName,
                     activeSpeakerRole = bossProfile.role,
                     isOwnerBossVerified = true,
@@ -1257,45 +1965,96 @@ object VoiceBiometricsEngine {
                     isWaitingForNewSpeakerName = false,
                     hasOwnerBossProfile = hasBoss,
                     detectedGender = bossProfile.gender,
+                    genderConfidencePercent = genderResult.confidencePercent,
+                    recommendedBanglaAddress = address,
                     currentPitchHz = pitchHz.toInt(),
                     spectralCentroidHz = centroidHz.toInt(),
-                    similarityScorePercent = max(simPct, 84),
+                    formantF1Hz = f1Hz.toInt(),
+                    formantF2Hz = f2Hz.toInt(),
+                    similarityScorePercent = max(simPct, 82),
                     liveVoiceRmsLevel = normRms,
                     waveformBars = waveformBars,
                     snrDb = snrDb,
                     antiSpoofLivenessScore = livenessScore,
-                    isSuspectedSpoof = suspectedSpoof,
-                    spoofReasonBn = spoofReason,
+                    isSuspectedSpoof = false,
+                    spoofReasonBn = "",
                     detectedMood = mood,
                     isCurrentlySpeaking = true,
                     liveHudBadgeText = badge
                 )
+                _state.value = nextState
+                notifyLiveSpeakerChangedIfNeeded(nextState)
             } else {
                 unknownSpeakerConsecutiveFrames++
-                val waitingForName = unknownSpeakerConsecutiveFrames >= 3
-                val badge = "🎙️ নতুন কণ্ঠ: ${acousticGender.labelBn} (${acousticGender.labelEn} • ${pitchHz.toInt()}Hz • নাম বললে চিনে নেবে)"
-                _state.value = current.copy(
-                    activeSpeakerName = "নতুন বক্তা (${acousticGender.labelBn})",
-                    activeSpeakerRole = SpeakerRole.GUEST_FRIEND,
-                    isOwnerBossVerified = !hasBoss && !suspectedSpoof,
+                val waitingForName = unknownSpeakerConsecutiveFrames >= 2
+                val assignedRole = if (acousticGender == DetectedSpeakerGender.CHILD) {
+                    SpeakerRole.RESTRICTED_CHILD
+                } else {
+                    SpeakerRole.GUEST_FRIEND
+                }
+                val guestLabel = when (acousticGender) {
+                    DetectedSpeakerGender.FEMALE -> "অতিথি (মেয়ে)"
+                    DetectedSpeakerGender.MALE -> "অতিথি (ছেলে)"
+                    DetectedSpeakerGender.CHILD -> "শিশু (Safe Mode)"
+                    DetectedSpeakerGender.UNKNOWN -> "নতুন বক্তা"
+                }
+                val address = computeRecommendedBanglaAddress(
+                    isOwnerBossVerified = false,
+                    isKnownSpeaker = false,
+                    speakerName = guestLabel,
+                    gender = acousticGender,
+                    isSuspectedSpoof = false
+                )
+                val badge = buildHudBadgeText(
+                    speakerName = guestLabel,
+                    gender = acousticGender,
+                    isOwnerVerified = false,
+                    isKnownSpeaker = false,
+                    hasBossProfile = hasBoss,
+                    similarityPct = simPct,
+                    isSuspectedSpoof = false,
+                    address = address
+                )
+                val switched = !current.activeSpeakerName.equals(guestLabel, ignoreCase = true) || current.isOwnerBossVerified
+                val nextState = current.copy(
+                    activeSpeakerName = guestLabel,
+                    activeSpeakerRole = assignedRole,
+                    isOwnerBossVerified = !hasBoss,
                     isKnownEnrolledSpeaker = false,
                     isWaitingForNewSpeakerName = waitingForName,
                     hasOwnerBossProfile = hasBoss,
                     detectedGender = acousticGender,
+                    genderConfidencePercent = genderResult.confidencePercent,
+                    recommendedBanglaAddress = address,
                     currentPitchHz = pitchHz.toInt(),
                     spectralCentroidHz = centroidHz.toInt(),
+                    formantF1Hz = f1Hz.toInt(),
+                    formantF2Hz = f2Hz.toInt(),
                     similarityScorePercent = simPct,
                     liveVoiceRmsLevel = normRms,
                     waveformBars = waveformBars,
                     snrDb = snrDb,
                     antiSpoofLivenessScore = livenessScore,
-                    isSuspectedSpoof = suspectedSpoof,
-                    spoofReasonBn = spoofReason,
+                    isSuspectedSpoof = false,
+                    spoofReasonBn = "",
+                    speakerSwitchCount = if (switched) current.speakerSwitchCount + 1 else current.speakerSwitchCount,
                     detectedMood = mood,
                     isCurrentlySpeaking = true,
                     liveHudBadgeText = badge
                 )
+                _state.value = nextState
+                notifyLiveSpeakerChangedIfNeeded(nextState)
             }
+        }
+    }
+
+    private fun notifyLiveSpeakerChangedIfNeeded(st: VoiceBiometricsState) {
+        val sig = "${st.activeSpeakerName}|${st.detectedGender.id}|${st.isOwnerBossVerified}|${st.isSuspectedSpoof}|${st.recommendedBanglaAddress}"
+        val now = System.currentTimeMillis()
+        if (sig != lastEmittedSpeakerSig && now - lastSpeakerNotifyAtMs >= 550L) {
+            lastEmittedSpeakerSig = sig
+            lastSpeakerNotifyAtMs = now
+            onLiveSpeakerChangedListener?.invoke(st)
         }
     }
 
@@ -1305,61 +2064,99 @@ object VoiceBiometricsEngine {
         isOwnerVerified: Boolean,
         isKnownSpeaker: Boolean,
         hasBossProfile: Boolean,
-        similarityPct: Int
+        similarityPct: Int,
+        isSuspectedSpoof: Boolean = false,
+        address: String = "স্যার"
     ): String {
+        if (isSuspectedSpoof) return "🚫 রেকর্ডেড / স্পিকার অডিও ব্লকড!"
         return when {
             isOwnerVerified && hasBossProfile ->
-                "🎙️ বক্তা: $speakerName (${gender.labelEn} • Verified ${if (similarityPct > 0) "$similarityPct%" else ""})".trim()
+                "👑 মালিক: $speakerName (${gender.labelBn} • সম্বোধন: $address • ${if (similarityPct > 0) "$similarityPct%" else "Verified"})"
             isKnownSpeaker ->
-                "🎙️ বক্তা: $speakerName (${gender.labelBn} • ${gender.labelEn})"
+                "👤 পরিচিত: $speakerName (${gender.labelBn} • সম্বোধন: $address)"
             else ->
-                "🎙️ নতুন কণ্ঠ: ${gender.labelBn} (${gender.labelEn} • নাম বললে সেভ হবে)"
+                "🎙️ নতুন কণ্ঠ: ${gender.labelBn} (সম্বোধন: $address • নাম বললে সেভ হবে)"
         }
     }
 
     /**
-     * Guided 3-Sentence Boss Voice Calibration & Multi-Speaker Voice Training:
-     * - Zero Mic Conflict: If `MultimodalLiveService` is already streaming mic audio (`lastLiveMicStreamFrameAtMs` < 1500ms),
-     *   it NEVER opens a competing `AudioRecord`—it reads directly from the live stream!
-     * - If `MultimodalLiveService` is offline, it opens a dedicated `AudioRecord` so training works anytime.
+     * Gemini / Google Assistant-Style Interactive Word-by-Word Voice Match Calibration:
+     * - Displays one crisp phrase at a time; each word illuminates PURE WHITE in real time as the user speaks it!
+     * - Uses live SpeechRecognizer (partial results) when Live is offline OR Gemini Live `inputTranscription` when Live is active.
+     * - Simultaneously captures 32-dim Deep Acoustic Voiceprints (F0 + F1/F2/F3 formants + Mel/MFCC) for every step!
+     * - Never advances during silence; auto-advances with an animated checkmark the instant all words in a phrase turn white.
      */
     @SuppressLint("MissingPermission")
     fun startFiveSecondVoiceEnrollment(
         context: Context,
         speakerName: String = "বস",
         isOwnerBoss: Boolean = true,
-        durationSeconds: Int = if (isOwnerBoss) 8 else 5,
+        durationSeconds: Int = if (isOwnerBoss) 75 else 45,
+        genderOverride: DetectedSpeakerGender? = null,
         onComplete: (String) -> Unit = {}
     ) {
         init(context)
+        val appCtx = context.applicationContext
         val cleanName = speakerName.trim().ifBlank { if (isOwnerBoss) "বস" else "মেহমান" }
         standaloneEnrollmentJob?.cancel()
+        enrollmentStepCompleteJob?.cancel()
+        stopEnrollmentSpeechRecognizerOnMain()
 
         synchronized(rollingFrameLock) {
             enrollmentPitches.clear()
             enrollmentCentroids.clear()
+            enrollmentF1s.clear()
+            enrollmentF2s.clear()
             enrollmentEmbeddings.clear()
+            enrollmentStepBuckets.forEach { it.clear() }
         }
+
+        val phrases = if (isOwnerBoss) BOSS_CALIBRATION_SENTENCES else buildGuestVoiceMatchPhrases(cleanName)
+        val toneLabels = if (isOwnerBoss) BOSS_CALIBRATION_TONE_LABELS else listOf("পরিচিতি", "স্বাভাবিক কণ্ঠ", "ভয়েস প্রিন্ট")
+        activeEnrollmentContext = appCtx
+        activeEnrollmentOnComplete = onComplete
+        activeEnrollmentGenderOverride = genderOverride
+        activeEnrollmentPhrases = phrases
+        activeEnrollmentToneLabels = toneLabels
+        enrollmentStepTransitioning = false
+        enrollmentVoicedFramesThisStep = 0
+        lastEnrollmentSttMatchAtMs = System.currentTimeMillis()
+
+        val firstPhrase = phrases.first()
+        val firstWords = tokenizePhraseWords(firstPhrase)
 
         _state.value = _state.value.copy(
             isEnrolling = true,
+            isEnrollmentCompletedSuccess = false,
+            enrollmentCompletedSummaryBn = "",
+            isStepJustCompleted = false,
             enrollmentTargetName = cleanName,
             enrollmentIsOwnerBoss = isOwnerBoss,
             enrollmentStepIndex = 0,
-            enrollmentTotalSteps = BOSS_CALIBRATION_SENTENCES.size,
-            currentCalibrationSentenceBn = BOSS_CALIBRATION_SENTENCES.first(),
-            enrollmentProgressPercent = 5,
-            liveHudBadgeText = "🎙️ ভয়েস ট্রেনিং চলছে ($cleanName): নিচের বাক্যগুলো স্বাভাবিক গলায় পড়ুন..."
+            enrollmentTotalSteps = phrases.size,
+            enrollmentPhrases = phrases,
+            enrollmentStepToneLabelBn = toneLabels.firstOrNull().orEmpty(),
+            currentCalibrationSentenceBn = firstPhrase,
+            currentStepWords = firstWords,
+            matchedWordFlags = List(firstWords.size) { false },
+            matchedWordCount = 0,
+            liveRecognizedWordsText = "",
+            enrollmentStatusHintBn = "মাইকের কাছে স্বাভাবিক গলায় উপরের কথাটি বলুন...",
+            enrollmentProgressPercent = 4,
+            liveHudBadgeText = "🎙️ ভয়েস ম্যাচ চলছে ($cleanName • ধাপ ১/${phrases.size})"
         )
+
+        val liveStreamActive = (System.currentTimeMillis() - lastLiveMicStreamFrameAtMs) < 1500L
+        if (!liveStreamActive) {
+            startEnrollmentSpeechRecognizerOnMain(appCtx)
+        }
 
         standaloneEnrollmentJob = scope.launch {
             val hasPerm = ContextCompat.checkSelfPermission(
-                context,
+                appCtx,
                 android.Manifest.permission.RECORD_AUDIO
             ) == PackageManager.PERMISSION_GRANTED
 
-            // Only open a standalone AudioRecord if MultimodalLiveService is NOT actively streaming mic audio
-            val liveStreamActive = (System.currentTimeMillis() - lastLiveMicStreamFrameAtMs) < 1500L
             var tempRecorder: AudioRecord? = null
             if (!liveStreamActive && hasPerm) {
                 runCatching {
@@ -1381,63 +2178,427 @@ object VoiceBiometricsEngine {
                 }
             }
 
-            val totalDurationMs = (durationSeconds.coerceIn(4, 12) * 1000L)
+            val maxSessionMs = (durationSeconds.coerceIn(30, 120) * 1000L)
             val startMs = System.currentTimeMillis()
             val pcmBuf = ByteArray(1600)
 
             try {
-                while (_state.value.isEnrolling && (System.currentTimeMillis() - startMs < totalDurationMs)) {
-                    val elapsed = System.currentTimeMillis() - startMs
-                    val timePct = ((elapsed * 100L) / totalDurationMs).toInt().coerceIn(5, 99)
-                    val stepIdx = when {
-                        timePct < 34 -> 0
-                        timePct < 68 -> 1
-                        else -> 2
-                    }
-                    _state.value = _state.value.copy(
-                        enrollmentProgressPercent = max(_state.value.enrollmentProgressPercent, timePct),
-                        enrollmentStepIndex = stepIdx,
-                        currentCalibrationSentenceBn = BOSS_CALIBRATION_SENTENCES.getOrElse(stepIdx) { BOSS_CALIBRATION_SENTENCES.last() },
-                        liveHudBadgeText = "🎙️ ভয়েস প্রিন্ট স্ক্যান হচ্ছে ($cleanName • ধাপ ${stepIdx + 1}/৩ • $timePct%)..."
-                    )
-
+                while (_state.value.isEnrolling && (System.currentTimeMillis() - startMs < maxSessionMs)) {
                     val rec = tempRecorder
                     if (rec != null && rec.RecordingStateSafe() == AudioRecord.RECORDSTATE_RECORDING) {
                         val readBytes = rec.read(pcmBuf, 0, pcmBuf.size)
                         if (readBytes > 0) {
                             processIncoming16kHzPcmFrame(
-                                context = context,
+                                context = appCtx,
                                 pcm16LeBytes = pcmBuf.copyOf(readBytes),
                                 isAgentCurrentlySpeaking = false,
                                 fromLiveStream = false
                             )
+                        } else {
+                            delay(50L)
                         }
                     } else {
-                        delay(80L)
+                        delay(70L)
                     }
                 }
             } finally {
                 runCatching { tempRecorder?.stop() }
                 runCatching { tempRecorder?.release() }
+                stopEnrollmentSpeechRecognizerOnMain()
             }
 
-            val resultMsg = finalizeEnrollmentFromCollectedFrames(
-                context = context,
-                speakerName = cleanName,
-                isOwnerBoss = isOwnerBoss,
-                genderOverride = null,
-                spokenSampleText = BOSS_CALIBRATION_SENTENCES.joinToString(" ")
-            )
-            onComplete(resultMsg)
+            // If timeout reached while still enrolling with enough frames, finalize gracefully
+            if (_state.value.isEnrolling) {
+                completeEntireVoiceMatchSession(appCtx)
+            }
         }
+    }
+
+    fun retryCurrentEnrollmentStep() {
+        val st = _state.value
+        if (!st.isEnrolling) return
+        enrollmentStepCompleteJob?.cancel()
+        enrollmentStepTransitioning = false
+        enrollmentVoicedFramesThisStep = 0
+        lastEnrollmentSttMatchAtMs = System.currentTimeMillis()
+        synchronized(rollingFrameLock) {
+            val idx = st.enrollmentStepIndex.coerceIn(0, 4)
+            enrollmentStepBuckets[idx].clear()
+        }
+        val words = st.currentStepWords
+        _state.value = st.copy(
+            matchedWordFlags = List(words.size) { false },
+            matchedWordCount = 0,
+            liveRecognizedWordsText = "",
+            isStepJustCompleted = false,
+            enrollmentStatusHintBn = "আবার বলুন — প্রতিটি শব্দ বললে সাদা হয়ে উঠবে"
+        )
+        val liveStreamActive = (System.currentTimeMillis() - lastLiveMicStreamFrameAtMs) < 1500L
+        if (!liveStreamActive) {
+            activeEnrollmentContext?.let { startEnrollmentSpeechRecognizerOnMain(it) }
+        }
+    }
+
+    fun skipOrAdvanceEnrollmentStep(context: Context) {
+        val st = _state.value
+        if (!st.isEnrolling || enrollmentStepTransitioning) return
+        val words = st.currentStepWords
+        _state.value = st.copy(
+            matchedWordFlags = List(words.size) { true },
+            matchedWordCount = words.size
+        )
+        triggerVoiceMatchStepCompleted(context.applicationContext)
+    }
+
+    fun dismissEnrollmentSuccessState() {
+        _state.value = _state.value.copy(
+            isEnrollmentCompletedSuccess = false,
+            enrollmentCompletedSummaryBn = ""
+        )
+    }
+
+    /**
+     * Real-time Word-by-Word White Highlighter for Gemini Voice Match!
+     * Matches partial or final spoken words (Bangla + English phonetic equivalents) against the current target phrase.
+     */
+    fun processEnrollmentSpokenTranscript(context: Context, spokenText: String) {
+        val st = _state.value
+        if (!st.isEnrolling || enrollmentStepTransitioning || st.isStepJustCompleted) return
+        val clean = spokenText.trim()
+        if (clean.isBlank()) return
+
+        val targetWords = st.currentStepWords
+        if (targetWords.isEmpty()) return
+
+        val spokenTokens = tokenizePhraseWords(clean).map { normalizeBanglaVoiceMatchToken(it) }.filter { it.isNotBlank() }
+        if (spokenTokens.isEmpty()) return
+
+        lastEnrollmentSttMatchAtMs = System.currentTimeMillis()
+
+        val newFlags = if (st.matchedWordFlags.size == targetWords.size) {
+            st.matchedWordFlags.toMutableList()
+        } else {
+            MutableList(targetWords.size) { false }
+        }
+
+        val normalizedTargets = targetWords.map { normalizeBanglaVoiceMatchToken(it) }
+        var highestMatchedIdx = -1
+        for (i in newFlags.indices) {
+            if (newFlags[i]) highestMatchedIdx = i
+        }
+
+        // Match spoken tokens against target phrase words using exact + prefix + fuzzy character similarity
+        for (tIdx in normalizedTargets.indices) {
+            if (newFlags[tIdx]) continue
+            val targetTok = normalizedTargets[tIdx]
+            val matched = spokenTokens.any { sp -> isFuzzyVoiceMatchWord(sp, targetTok) }
+            if (matched) {
+                newFlags[tIdx] = true
+                if (tIdx > highestMatchedIdx) highestMatchedIdx = tIdx
+            }
+        }
+
+        // Smooth left-to-right sweep: if a later word matched (e.g. word 4 matched), illuminate prior words white too
+        if (highestMatchedIdx >= 0) {
+            for (k in 0..highestMatchedIdx) {
+                newFlags[k] = true
+            }
+        }
+
+        // Accent tolerance: if user spoke as many words as the sentence and matched at least 2 keywords (or 40%+), complete the phrase!
+        val matchedCountBeforeBoost = newFlags.count { it }
+        if (spokenTokens.size >= targetWords.size && matchedCountBeforeBoost >= max(2, (targetWords.size * 0.45f).toInt())) {
+            for (k in newFlags.indices) newFlags[k] = true
+        } else if (spokenTokens.size > matchedCountBeforeBoost && matchedCountBeforeBoost >= 1) {
+            // Progressive fill based on natural spoken word count once the user has started reading the right phrase
+            val naturalSweep = min(targetWords.size, spokenTokens.size)
+            for (k in 0 until naturalSweep) newFlags[k] = true
+        }
+
+        val finalMatchedCount = newFlags.count { it }
+        val totalSteps = st.enrollmentTotalSteps.coerceAtLeast(1)
+        val stepFrac = finalMatchedCount.toFloat() / targetWords.size.toFloat()
+        val overallPct = (((st.enrollmentStepIndex + stepFrac) / totalSteps.toFloat()) * 100f)
+            .toInt()
+            .coerceIn(4, 99)
+
+        _state.value = st.copy(
+            matchedWordFlags = newFlags,
+            matchedWordCount = finalMatchedCount,
+            liveRecognizedWordsText = clean.take(64),
+            enrollmentProgressPercent = max(st.enrollmentProgressPercent, overallPct),
+            enrollmentStatusHintBn = if (finalMatchedCount >= targetWords.size) {
+                "চমৎকার! কণ্ঠস্বর গৃহীত হয়েছে ✓"
+            } else {
+                "শুনছি... বাকি শব্দগুলো বলুন ($finalMatchedCount/${targetWords.size})"
+            },
+            liveHudBadgeText = "🎙️ ভয়েস ম্যাচ (ধাপ ${st.enrollmentStepIndex + 1}/$totalSteps • $finalMatchedCount/${targetWords.size} শব্দ)"
+        )
+
+        if (finalMatchedCount >= targetWords.size) {
+            triggerVoiceMatchStepCompleted(context.applicationContext)
+        }
+    }
+
+    private fun triggerVoiceMatchStepCompleted(context: Context) {
+        if (enrollmentStepTransitioning) return
+        enrollmentStepTransitioning = true
+        enrollmentStepCompleteJob?.cancel()
+
+        val st = _state.value
+        val stepIdx = st.enrollmentStepIndex
+        val totalSteps = activeEnrollmentPhrases.size.coerceAtLeast(1)
+        val completedPct = (((stepIdx + 1) * 100) / totalSteps).coerceIn(10, 99)
+
+        _state.value = st.copy(
+            isStepJustCompleted = true,
+            enrollmentProgressPercent = completedPct,
+            enrollmentStatusHintBn = "চমৎকার! ধাপ ${stepIdx + 1}/$totalSteps সম্পন্ন ✓"
+        )
+
+        enrollmentStepCompleteJob = scope.launch {
+            delay(850L)
+            if (!_state.value.isEnrolling) return@launch
+
+            val nextStep = stepIdx + 1
+            if (nextStep < totalSteps) {
+                val nextPhrase = activeEnrollmentPhrases[nextStep]
+                val nextWords = tokenizePhraseWords(nextPhrase)
+                val nextTone = activeEnrollmentToneLabels.getOrElse(nextStep) { "ধাপ ${nextStep + 1}" }
+                enrollmentVoicedFramesThisStep = 0
+                lastEnrollmentSttMatchAtMs = System.currentTimeMillis()
+                enrollmentStepTransitioning = false
+
+                _state.value = _state.value.copy(
+                    enrollmentStepIndex = nextStep,
+                    enrollmentStepToneLabelBn = nextTone,
+                    currentCalibrationSentenceBn = nextPhrase,
+                    currentStepWords = nextWords,
+                    matchedWordFlags = List(nextWords.size) { false },
+                    matchedWordCount = 0,
+                    liveRecognizedWordsText = "",
+                    isStepJustCompleted = false,
+                    enrollmentStatusHintBn = "এবার এই বাক্যটি বলুন...",
+                    liveHudBadgeText = "🎙️ ভয়েস ম্যাচ (ধাপ ${nextStep + 1}/$totalSteps)"
+                )
+
+                val liveStreamActive = (System.currentTimeMillis() - lastLiveMicStreamFrameAtMs) < 1500L
+                if (!liveStreamActive) {
+                    startEnrollmentSpeechRecognizerOnMain(context)
+                }
+            } else {
+                completeEntireVoiceMatchSession(context)
+            }
+        }
+    }
+
+    private fun completeEntireVoiceMatchSession(context: Context) {
+        val st = _state.value
+        val targetName = st.enrollmentTargetName.ifBlank { if (st.enrollmentIsOwnerBoss) "বস" else "মেহমান" }
+        val isBoss = st.enrollmentIsOwnerBoss
+        val genderOverride = activeEnrollmentGenderOverride
+        val callback = activeEnrollmentOnComplete
+
+        enrollmentStepTransitioning = false
+        stopEnrollmentSpeechRecognizerOnMain()
+        standaloneEnrollmentJob?.cancel()
+        standaloneEnrollmentJob = null
+
+        val resultMsg = finalizeEnrollmentFromCollectedFrames(
+            context = context,
+            speakerName = targetName,
+            isOwnerBoss = isBoss,
+            genderOverride = genderOverride,
+            spokenSampleText = activeEnrollmentPhrases.joinToString(" ")
+        )
+        _state.value = _state.value.copy(
+            isEnrolling = false,
+            isStepJustCompleted = false,
+            isEnrollmentCompletedSuccess = true,
+            enrollmentCompletedSummaryBn = resultMsg,
+            enrollmentProgressPercent = 100
+        )
+        callback?.invoke(resultMsg)
+    }
+
+    private fun startEnrollmentSpeechRecognizerOnMain(context: Context) {
+        val appCtx = context.applicationContext
+        val hasPerm = ContextCompat.checkSelfPermission(
+            appCtx,
+            android.Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasPerm) return
+
+        mainHandler.post {
+            if (!_state.value.isEnrolling) return@post
+            runCatching {
+                enrollmentSpeechRecognizer?.destroy()
+                enrollmentSpeechRecognizer = null
+                if (!SpeechRecognizer.isRecognitionAvailable(appCtx)) return@runCatching
+
+                val recognizer = SpeechRecognizer.createSpeechRecognizer(appCtx)
+                enrollmentSpeechRecognizer = recognizer
+                recognizer.setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        if (_state.value.isEnrolling && !_state.value.isStepJustCompleted) {
+                            _state.value = _state.value.copy(
+                                enrollmentStatusHintBn = "শুনছি... উপরের কথাটি পড়ুন"
+                            )
+                        }
+                    }
+
+                    override fun onBeginningOfSpeech() {
+                        _state.value = _state.value.copy(isCurrentlySpeaking = true)
+                    }
+
+                    override fun onRmsChanged(rmsdB: Float) {
+                        if (!_state.value.isEnrolling) return
+                        // Feed live RMS to orb/waveform when SpeechRecognizer has primary mic focus
+                        val norm = ((rmsdB + 2f) / 12f).coerceIn(0.06f, 1f)
+                        if (norm > _state.value.liveVoiceRmsLevel * 0.8f) {
+                            val dynamicBars = List(WAVEFORM_BAR_COUNT) { idx ->
+                                val shape = 1f - abs((idx - WAVEFORM_BAR_COUNT / 2f) / (WAVEFORM_BAR_COUNT / 2f)) * 0.55f
+                                (norm * shape).coerceIn(0.08f, 1f)
+                            }
+                            _state.value = _state.value.copy(
+                                liveVoiceRmsLevel = norm,
+                                waveformBars = dynamicBars,
+                                isCurrentlySpeaking = norm > 0.22f
+                            )
+                        }
+                    }
+
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+                    override fun onEndOfSpeech() {}
+
+                    override fun onError(error: Int) {
+                        if (_state.value.isEnrolling && !enrollmentStepTransitioning) {
+                            mainHandler.postDelayed({
+                                if (_state.value.isEnrolling && !enrollmentStepTransitioning) {
+                                    startEnrollmentSpeechRecognizerOnMain(appCtx)
+                                }
+                            }, 350L)
+                        }
+                    }
+
+                    override fun onResults(results: Bundle?) {
+                        val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                        val best = matches.firstOrNull().orEmpty()
+                        if (best.isNotBlank()) {
+                            processEnrollmentSpokenTranscript(appCtx, best)
+                        }
+                        if (_state.value.isEnrolling && !enrollmentStepTransitioning) {
+                            mainHandler.postDelayed({
+                                if (_state.value.isEnrolling && !enrollmentStepTransitioning) {
+                                    startEnrollmentSpeechRecognizerOnMain(appCtx)
+                                }
+                            }, 280L)
+                        }
+                    }
+
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        val partials = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                        val text = partials.firstOrNull().orEmpty()
+                        if (text.isNotBlank()) {
+                            processEnrollmentSpokenTranscript(appCtx, text)
+                        }
+                    }
+
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                })
+
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "bn-BD")
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "bn-BD")
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
+                }
+                recognizer.startListening(intent)
+            }
+        }
+    }
+
+    private fun stopEnrollmentSpeechRecognizerOnMain() {
+        mainHandler.post {
+            runCatching {
+                enrollmentSpeechRecognizer?.stopListening()
+                enrollmentSpeechRecognizer?.cancel()
+                enrollmentSpeechRecognizer?.destroy()
+            }
+            enrollmentSpeechRecognizer = null
+        }
+    }
+
+    private fun tokenizePhraseWords(phrase: String): List<String> =
+        phrase.trim()
+            .split(Regex("[\\s,।?!—\\-]+"))
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+
+    private fun normalizeBanglaVoiceMatchToken(raw: String): String {
+        val cleaned = raw.lowercase(Locale.ROOT)
+            .replace(Regex("[^\\u0980-\\u09FFa-z0-9]"), "")
+            .replace("য়", "য়")
+            .replace("ড়", "ড়")
+            .replace("ঢ়", "ঢ়")
+            .replace("কন্ঠ", "কণ্ঠ")
+            .trim()
+        return when (cleaned) {
+            "hello", "helo", "হেলো", "হ্যালো", "হালো" -> "হ্যালো"
+            "ok", "okay", "ওকে", "ওক" -> "ওকে"
+            "hey", "he", "হেই", "হে", "হাই", "hi" -> "হেই"
+            "archer", "arcer", "archar", "আচার", "আরচার", "আর্চার", "অর্চার", "আর্সার" -> "আর্চার"
+            "boss", "bos", "বস", "বশ" -> "বস"
+            "voice", "ভয়েস", "ভয়েস", "ভয়েজ", "বয়েস" -> "ভয়েস"
+            "lock", "lok", "লক", "লগ" -> "লক"
+            "message", "sms", "মেসেজ", "ম্যাসেজ", "মেসেস" -> "মেসেজ"
+            "check", "cek", "চেক", "চেখ" -> "চেক"
+            "malik", "owner", "মালিক", "মালীক" -> "মালিক"
+            "weather", "আবহাওয়া", "আবহাওয়া", "আবহাওযা" -> "আবহাওয়া"
+            else -> cleaned
+        }
+    }
+
+    private fun isFuzzyVoiceMatchWord(spoken: String, target: String): Boolean {
+        if (spoken.isBlank() || target.isBlank()) return false
+        if (spoken == target) return true
+        if (spoken.length >= 2 && target.length >= 2 && (spoken.contains(target) || target.contains(spoken))) return true
+        // Prefix match for Bengali inflections (e.g. "আর্চারের" vs "আর্চার", "মেসেজগুলো" vs "মেসেজ")
+        val minPrefix = min(3, min(spoken.length, target.length))
+        if (minPrefix >= 2 && spoken.substring(0, minPrefix) == target.substring(0, minPrefix)) return true
+        // Character overlap similarity
+        val maxLen = max(spoken.length, target.length).coerceAtLeast(1)
+        var common = 0
+        val targetChars = target.toMutableList()
+        for (ch in spoken) {
+            val idx = targetChars.indexOf(ch)
+            if (idx >= 0) {
+                common++
+                targetChars.removeAt(idx)
+            }
+        }
+        return (common.toFloat() / maxLen.toFloat()) >= 0.58f
     }
 
     fun cancelActiveEnrollment() {
         standaloneEnrollmentJob?.cancel()
         standaloneEnrollmentJob = null
+        enrollmentStepCompleteJob?.cancel()
+        enrollmentStepCompleteJob = null
+        enrollmentStepTransitioning = false
+        stopEnrollmentSpeechRecognizerOnMain()
         _state.value = _state.value.copy(
             isEnrolling = false,
-            enrollmentProgressPercent = 0
+            isStepJustCompleted = false,
+            isEnrollmentCompletedSuccess = false,
+            enrollmentProgressPercent = 0,
+            matchedWordFlags = emptyList(),
+            matchedWordCount = 0,
+            liveRecognizedWordsText = "",
+            liveHudBadgeText = "🎙️ ভয়েস ম্যাচ বাতিল করা হয়েছে"
         )
     }
 
@@ -1447,10 +2608,6 @@ object VoiceBiometricsEngine {
         AudioRecord.RECORDSTATE_STOPPED
     }
 
-    /**
-     * Enrolls Boss or any guest speaker ("সিয়াম", "রাহাত", etc.) immediately from the rolling vocal buffer
-     * and learns their speaking style & vocabulary.
-     */
     fun enrollSpeakerFromRecentVoiceBuffer(
         context: Context,
         speakerName: String,
@@ -1464,10 +2621,16 @@ object VoiceBiometricsEngine {
             if (enrollmentEmbeddings.isEmpty() && rollingEmbeddings.isNotEmpty()) {
                 enrollmentPitches.clear()
                 enrollmentCentroids.clear()
+                enrollmentF1s.clear()
+                enrollmentF2s.clear()
                 enrollmentEmbeddings.clear()
+                enrollmentStepBuckets.forEach { it.clear() }
                 enrollmentPitches.addAll(rollingPitchHistory)
                 enrollmentCentroids.addAll(rollingCentroidHistory)
+                enrollmentF1s.addAll(rollingF1History)
+                enrollmentF2s.addAll(rollingF2History)
                 enrollmentEmbeddings.addAll(rollingEmbeddings)
+                enrollmentStepBuckets[0].addAll(rollingEmbeddings)
             }
         }
         return finalizeEnrollmentFromCollectedFrames(
@@ -1488,58 +2651,79 @@ object VoiceBiometricsEngine {
     ): String {
         val pitches: List<Float>
         val centroids: List<Float>
+        val f1s: List<Float>
+        val f2s: List<Float>
         val embeddings: List<FloatArray>
+        val perStepCentroids: List<List<Float>>
         val recentWords: List<String>
 
         synchronized(rollingFrameLock) {
             val srcPitches = if (enrollmentPitches.size >= 3) enrollmentPitches else rollingPitchHistory.toList()
             val srcCentroids = if (enrollmentCentroids.size >= 3) enrollmentCentroids else rollingCentroidHistory.toList()
+            val srcF1s = if (enrollmentF1s.size >= 3) enrollmentF1s else rollingF1History.toList()
+            val srcF2s = if (enrollmentF2s.size >= 3) enrollmentF2s else rollingF2History.toList()
             val srcEmbs = if (enrollmentEmbeddings.size >= 3) enrollmentEmbeddings else rollingEmbeddings.toList()
 
             pitches = srcPitches.toList()
             centroids = srcCentroids.toList()
+            f1s = srcF1s.toList()
+            f2s = srcF2s.toList()
             embeddings = srcEmbs.toList()
+            perStepCentroids = enrollmentStepBuckets
+                .filter { it.isNotEmpty() }
+                .map { bucket -> averageAndNormalizeEmbeddings(bucket).toList() }
             recentWords = rollingSpokenWords.toList()
 
             enrollmentPitches.clear()
             enrollmentCentroids.clear()
+            enrollmentF1s.clear()
+            enrollmentF2s.clear()
             enrollmentEmbeddings.clear()
+            enrollmentStepBuckets.forEach { it.clear() }
         }
 
         val meanPitch = if (pitches.isNotEmpty()) medianFloat(pitches) else {
-            if (genderOverride == DetectedSpeakerGender.FEMALE) 210f else 128f
+            when (genderOverride) {
+                DetectedSpeakerGender.FEMALE -> 212f
+                DetectedSpeakerGender.CHILD -> 295f
+                else -> 128f
+            }
         }
-        val minPitch = if (pitches.isNotEmpty()) (pitches.minOrNull() ?: (meanPitch - 20f)) else (meanPitch - 20f)
-        val maxPitch = if (pitches.isNotEmpty()) (pitches.maxOrNull() ?: (meanPitch + 25f)) else (meanPitch + 25f)
+        val minPitch = if (pitches.isNotEmpty()) (pitches.minOrNull() ?: (meanPitch - 22f)) else (meanPitch - 22f)
+        val maxPitch = if (pitches.isNotEmpty()) (pitches.maxOrNull() ?: (meanPitch + 28f)) else (meanPitch + 28f)
         val pitchStd = if (pitches.size > 1) {
             val avg = pitches.average().toFloat()
             sqrt(pitches.map { (it - avg) * (it - avg) }.average()).toFloat().coerceAtLeast(8f)
         } else 14f
 
         val meanCentroid = if (centroids.isNotEmpty()) centroids.average().toFloat() else 1480f
+        val meanF1 = if (f1s.isNotEmpty()) medianFloat(f1s) else 480f
+        val meanF2 = if (f2s.isNotEmpty()) medianFloat(f2s) else 1500f
+
         val finalEmbedding = if (embeddings.isNotEmpty()) {
             averageAndNormalizeEmbeddings(embeddings)
         } else {
             val synth = FloatArray(EMBEDDING_DIM) { idx ->
                 when (idx) {
-                    12 -> ((meanPitch - 80f) / 280f) * 3.2f
-                    13 -> ((meanCentroid - 400f) / 3000f) * 2.6f
-                    else -> 0.25f + (idx * 0.02f)
+                    26 -> ((meanPitch - 75f) / 300f) * 3.4f
+                    27 -> ((meanF1 - 250f) / 700f) * 2.1f
+                    28 -> ((meanF2 - 900f) / 1800f) * 2.4f
+                    else -> 0.22f + (idx * 0.015f)
                 }
             }
             l2Normalize(synth)
         }
 
         val detectedGender = genderOverride?.takeIf { it != DetectedSpeakerGender.UNKNOWN }
-            ?: classifyGenderAndAgeGroup(meanPitch, meanCentroid)
+            ?: classifyGenderAndAgeGroupDetailed(meanPitch, meanCentroid, meanF1, meanF2, 2600f).gender
 
         val extractedWords = (spokenSampleText.split(Regex("\\s+")) + recentWords)
             .map { it.trim().replace(Regex("[^\\u0980-\\u09FFa-zA-Z0-9]"), "") }
             .filter { it.length >= 3 }
             .distinct()
-            .takeLast(16)
+            .takeLast(18)
 
-        val cadenceWpm = (115 + (embeddings.size.coerceIn(5, 60) / 2)).coerceIn(95, 165)
+        val cadenceWpm = (115 + (embeddings.size.coerceIn(5, 80) / 2)).coerceIn(95, 165)
         val styleSummary = buildSpeakingStyleSummaryBn(meanPitch, cadenceWpm, extractedWords)
 
         val nowStr = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
@@ -1547,14 +2731,20 @@ object VoiceBiometricsEngine {
             (isOwnerBoss && it.isOwnerBoss) || it.speakerName.equals(speakerName, ignoreCase = true)
         }
 
-        // If re-training Boss or an existing speaker, blend with existing profile for even higher accuracy
         val mergedEmbedding = if (existingProfile != null && existingProfile.embedding.size == EMBEDDING_DIM && embeddings.isNotEmpty()) {
             val blended = FloatArray(EMBEDDING_DIM) { i ->
-                existingProfile.embedding[i] * 0.35f + finalEmbedding[i] * 0.65f
+                existingProfile.embedding[i] * 0.30f + finalEmbedding[i] * 0.70f
             }
             l2Normalize(blended).toList()
         } else {
             finalEmbedding.toList()
+        }
+
+        val finalStepEmbeddings = when {
+            perStepCentroids.size >= 2 -> perStepCentroids
+            existingProfile != null && existingProfile.stepEmbeddings.isNotEmpty() ->
+                (existingProfile.stepEmbeddings + listOf(mergedEmbedding)).takeLast(5)
+            else -> listOf(mergedEmbedding)
         }
 
         val assignedRole = when {
@@ -1573,11 +2763,15 @@ object VoiceBiometricsEngine {
             maxPitchHz = maxPitch,
             pitchStdHz = pitchStd,
             spectralCentroidHz = meanCentroid,
+            formantF1Hz = meanF1,
+            formantF2Hz = meanF2,
             speakingCadenceWpm = cadenceWpm,
             speakingStyleSummaryBn = styleSummary,
             signatureWords = extractedWords,
             sampleCount = (existingProfile?.sampleCount ?: 0) + 1,
+            autoLearnUpdates = existingProfile?.autoLearnUpdates ?: 0,
             embedding = mergedEmbedding,
+            stepEmbeddings = finalStepEmbeddings,
             enrolledAtFormatted = existingProfile?.enrolledAtFormatted?.ifBlank { nowStr } ?: nowStr,
             role = assignedRole,
             allowGeneralChat = existingProfile?.allowGeneralChat ?: assignedRole.defaultGeneralChat,
@@ -1600,16 +2794,25 @@ object VoiceBiometricsEngine {
         unknownSpeakerConsecutiveFrames = 0
 
         val hasBoss = updatedList.any { it.isOwnerBoss }
+        val address = computeRecommendedBanglaAddress(
+            isOwnerBossVerified = isOwnerBoss,
+            isKnownSpeaker = true,
+            speakerName = newProfile.speakerName,
+            gender = newProfile.gender,
+            isSuspectedSpoof = false
+        )
         val badge = buildHudBadgeText(
             speakerName = newProfile.speakerName,
             gender = newProfile.gender,
             isOwnerVerified = isOwnerBoss,
             isKnownSpeaker = true,
             hasBossProfile = hasBoss,
-            similarityPct = 99
+            similarityPct = 99,
+            isSuspectedSpoof = false,
+            address = address
         )
 
-        _state.value = _state.value.copy(
+        val nextState = _state.value.copy(
             activeSpeakerName = newProfile.speakerName,
             activeSpeakerRole = newProfile.role,
             isOwnerBossVerified = isOwnerBoss || _state.value.isOwnerBossVerified,
@@ -1617,32 +2820,38 @@ object VoiceBiometricsEngine {
             isWaitingForNewSpeakerName = false,
             hasOwnerBossProfile = hasBoss,
             detectedGender = newProfile.gender,
+            genderConfidencePercent = 98,
+            recommendedBanglaAddress = address,
             currentPitchHz = meanPitch.toInt(),
             spectralCentroidHz = meanCentroid.toInt(),
+            formantF1Hz = meanF1.toInt(),
+            formantF2Hz = meanF2.toInt(),
             similarityScorePercent = 99,
             isEnrolling = false,
             enrollmentProgressPercent = 100,
             enrolledProfiles = updatedList,
             liveHudBadgeText = badge
         )
+        _state.value = nextState
+        notifyLiveSpeakerChangedIfNeeded(nextState)
 
         val logSummary = if (isOwnerBoss) {
-            "🔐 বসের মেইন ভয়েস প্রিন্ট ক্যালিব্রেট ও Google Drive-এ সিঙ্ক হয়েছে (${meanPitch.toInt()}Hz)"
+            "🔐 মালিকের ৫-ধাপ ডিপ ভয়েস প্রিন্ট (${finalStepEmbeddings.size} ক্লাস্টার • ${meanPitch.toInt()}Hz • F1:${meanF1.toInt()}/F2:${meanF2.toInt()}) লক ও Drive-এ সিঙ্ক হয়েছে"
         } else {
-            "👤 নতুন বক্তা '$speakerName' (${assignedRole.labelBn}) এনরোল ও Drive-এ সেভ হয়েছে"
+            "👤 নতুন বক্তা '$speakerName' (${detectedGender.labelBn} • ${assignedRole.labelBn} • ${meanPitch.toInt()}Hz) এনরোল ও Drive-এ সেভ হয়েছে"
         }
         appendSecurityLog(
             context = context,
-            eventType = if (isOwnerBoss) "CALIBRATED" else "GUEST_ENROLLED",
+            eventType = if (isOwnerBoss) "DEEP_CALIBRATED" else "GUEST_ENROLLED",
             speakerName = speakerName,
             summaryBn = logSummary,
             isWarning = false
         )
 
         return if (isOwnerBoss) {
-            "জি বস! আপনার মেইন ভয়েস প্রিন্ট ও কথা বলার ধরন (${detectedGender.labelBn} • ${meanPitch.toInt()}Hz • $styleSummary) সফলভাবে চিনে লক করা হয়েছে এবং Google Drive-এ অটো-সেভ হয়েছে। এখন থেকে আপনার কণ্ঠ শুনলেই আমি সাথে সাথে চিনে নেব!"
+            "জি স্যার! আপনার ৫-ধাপের ডিপ বায়োমেট্রিক ভয়েস প্রিন্ট (${detectedGender.labelBn} • ${meanPitch.toInt()}Hz • ${finalStepEmbeddings.size} ভোকাল লেয়ার) সফলভাবে লক ও Google Drive-এ সেভ হয়েছে। এখন থেকে আপনার কণ্ঠ, ছেলে, মেয়ে, শিশু ও রেকর্ডেড ভয়েস নিখুঁতভাবে আলাদা করতে পারব!"
         } else {
-            "জি বস! '$speakerName'-এর কণ্ঠস্বর ও কথা বলার ধরন (${detectedGender.labelBn} • ${assignedRole.labelBn} • ${meanPitch.toInt()}Hz) মেমোরি ও Google Drive-এ সেভ করে নিয়েছি। এখন থেকে '$speakerName' কথা বললেই আমি তার গলা শুনে চিনে ফেলব!"
+            "জি স্যার! '$speakerName'-এর কণ্ঠস্বর (${detectedGender.labelBn} • সম্বোধন: $address • ${meanPitch.toInt()}Hz) সেভ করে নিয়েছি। এখন থেকে '$speakerName' কথা বললেই সাথে সাথে চিনে নেব!"
         }
     }
 
@@ -1663,7 +2872,7 @@ object VoiceBiometricsEngine {
                 context = appCtx,
                 fileName = "All_Enrolled_Voice_Profiles.json",
                 contentBytes = jsonStr.toByteArray(Charsets.UTF_8),
-                summaryDescription = "Master 5TB Voice Biometrics Registry (${remaining.size} Speakers)",
+                summaryDescription = "Master Deep Voice Biometrics Registry (${remaining.size} Speakers)",
                 targetSubFolder = GoogleDriveMemorySyncService.SUBFOLDER_VOICE_PROFILES
             )
         }
@@ -1672,7 +2881,7 @@ object VoiceBiometricsEngine {
             enrolledProfiles = remaining,
             hasOwnerBossProfile = hasBoss,
             isOwnerBossVerified = !hasBoss,
-            liveHudBadgeText = if (hasBoss) _state.value.liveHudBadgeText else "🎙️ স্যারের ভয়েস ট্রেনিং করুন (৩টি বাক্য পড়ে মেইন ভয়েস লক করুন)"
+            liveHudBadgeText = if (hasBoss) _state.value.liveHudBadgeText else "🎙️ ৫ ধাপের ডিপ ভয়েস স্ক্যান করে মালিকের কণ্ঠ লক করুন"
         )
         return "'$profileIdOrName'-এর ভয়েস প্রিন্ট মুছে ফেলা হয়েছে।"
     }
@@ -1702,7 +2911,7 @@ object VoiceBiometricsEngine {
                 context = appCtx,
                 fileName = "VoicePrint_${safeName}.json",
                 contentBytes = singleProfileJson.toByteArray(Charsets.UTF_8),
-                summaryDescription = "Enrolled Speaker Voice Print (${latestProfile.speakerName} • ${latestProfile.gender.labelEn} • ${latestProfile.meanPitchHz.toInt()}Hz • ${latestProfile.speakingStyleSummaryBn})",
+                summaryDescription = "Deep 32D Voice Print (${latestProfile.speakerName} • ${latestProfile.gender.labelEn} • ${latestProfile.meanPitchHz.toInt()}Hz • AutoLearn ${latestProfile.autoLearnUpdates}x)",
                 targetSubFolder = GoogleDriveMemorySyncService.SUBFOLDER_VOICE_PROFILES
             )
 
@@ -1710,7 +2919,7 @@ object VoiceBiometricsEngine {
                 context = appCtx,
                 fileName = "All_Enrolled_Voice_Profiles.json",
                 contentBytes = jsonStr.toByteArray(Charsets.UTF_8),
-                summaryDescription = "Master 5TB Voice Biometrics Registry (${allProfiles.size} Speakers)",
+                summaryDescription = "Master Deep Voice Biometrics Registry (${allProfiles.size} Speakers)",
                 targetSubFolder = GoogleDriveMemorySyncService.SUBFOLDER_VOICE_PROFILES
             )
         }
@@ -1762,9 +2971,9 @@ object VoiceBiometricsEngine {
 
         val isGeneralAppAction = upperAction in setOf("OPEN_APP", "CHROME_WEB_ACTION", "PLAY_MUSIC", "SET_ALARM", "SET_TIMER") && !isPrivateAppOpen
 
-        // 1. Anti-Spoof Liveness Guard against loudspeaker/recorded voice replay on sensitive actions
-        if (st.isVoiceSecurityLockEnabled && isSensitiveCommand && st.isSuspectedSpoof && (st.antiSpoofStrictMode || st.antiSpoofLivenessScore < 34)) {
-            val spoofMsg = "🛡️ অ্যান্টি-স্পুফ ব্লক: লাইভ মানুষের কণ্ঠের বদলে সম্ভাব্য রেকর্ডেড/স্পিকার অডিও শনাক্ত হয়েছে (Liveness ${st.antiSpoofLivenessScore}%)। সরাসরি মাইকে কথা বলুন।"
+        // 1. Strict Recorded / Phone-Speaker Anti-Spoof Block (blocks BOTH sensitive & app control on replay!)
+        if (st.isVoiceSecurityLockEnabled && (isSensitiveCommand || isGeneralAppAction) && st.isSuspectedSpoof) {
+            val spoofMsg = "🛡️ অ্যান্টি-স্পুফ ব্লক: এটি সরাসরি মানুষের কণ্ঠ নয়—রেকর্ডেড বা ফোনের স্পিকার থেকে চালানো ভয়েস শনাক্ত হয়েছে (Liveness ${st.antiSpoofLivenessScore}%)। নিরাপত্তার কারণে আদেশটি ব্লক করা হলো।"
             _state.value = st.copy(lastSecurityGateEventBn = spoofMsg)
             return spoofMsg
         }
@@ -1775,61 +2984,92 @@ object VoiceBiometricsEngine {
             it.speakerName.equals(st.activeSpeakerName, ignoreCase = true)
         }
         val recentlyVerifiedBoss = (st.isOwnerBossVerified && !st.isSuspectedSpoof) ||
-            (!st.isSuspectedSpoof && System.currentTimeMillis() - lastVerifiedBossAtMs < 6500L)
+            (!st.isSuspectedSpoof && System.currentTimeMillis() - lastVerifiedBossAtMs < 3500L && st.activeSpeakerRole == SpeakerRole.OWNER_BOSS)
 
         if (recentlyVerifiedBoss) return null
 
-        // Check role-based granular permissions for known guests / family members
         if (activeProfile != null) {
             if (isGeneralAppAction && activeProfile.allowAppControl) return null
             if (isSensitiveCommand && activeProfile.allowSensitiveActions) return null
             if (isGeneralAppAction && !activeProfile.allowAppControl) {
-                val msg = "🔒 রোল পারমিশন: '${activeProfile.speakerName}' (${activeProfile.role.labelBn})-এর জন্য শুধুমাত্র সাধারণ চ্যাট অনুমোদিত; অ্যাপ চালানোর অনুমতি বসের প্যানেল থেকে বন্ধ রাখা আছে।"
+                val msg = "🔒 রোল পারমিশন: ${st.recommendedBanglaAddress}, আপনার জন্য শুধু সাধারণ চ্যাট অনুমোদিত; অ্যাপ কন্ট্রোল মালিকের প্যানেল থেকে বন্ধ রাখা আছে।"
                 _state.value = st.copy(lastSecurityGateEventBn = msg)
                 return msg
             }
         } else if (isGeneralAppAction) {
-            val msg = "🔒 গেস্ট মোড: অপরিচিত বক্তা শুধু সাধারণ চ্যাট করতে পারবেন। অ্যাপ চালু করতে হলে বসের কণ্ঠ বা অনুমোদন প্রয়োজন।"
+            val msg = "🔒 গেস্ট মোড: দুঃখিত ${st.recommendedBanglaAddress}, আপনি সাধারণ চ্যাট করতে পারবেন—তবে অ্যাপ চালানোর জন্য মালিকের (স্যারের) কণ্ঠ প্রয়োজন।"
             _state.value = st.copy(lastSecurityGateEventBn = msg)
             return msg
         }
 
         if (!isSensitiveCommand) return null
 
-        val currentSpeakerDesc = "${st.activeSpeakerName} (${st.detectedGender.labelBn} • ${st.activeSpeakerRole.labelBn})"
-        val blockMsg = "🔒 ভয়েস সিকিউরিটি গেট: দুঃখিত, বর্তমানে '$currentSpeakerDesc' কথা বলছেন—বসের অনুমোদন ছাড়া মেসেজ, কল, OTP বা ব্যক্তিগত অ্যাপ চালানো যাবে না; শুধু সাধারণ চ্যাট করতে পারবেন।"
+        val blockMsg = "🔒 ভয়েস সিকিউরিটি গেট: দুঃখিত ${st.recommendedBanglaAddress}, আমি বুঝতে পারছি আপনি মালিক নন (${st.detectedGender.labelBn} কণ্ঠ)—স্যারের অনুমতি ছাড়া মেসেজ, কল, OTP বা প্রাইভেট অ্যাপ চালানো যাবে না।"
         _state.value = st.copy(lastSecurityGateEventBn = blockMsg)
         return blockMsg
     }
 
+    /**
+     * Ultra-compact per-utterance live speaker grounding directive injected into Gemini Live
+     * on EVERY speech start and EVERY real-time speaker/gender/spoof switch!
+     */
+    fun buildLiveTurnSpeakerDirective(): String {
+        val st = _state.value
+        val identityTag = when {
+            st.isSuspectedSpoof -> "SPOOF_RECORDED_SPEAKER_BLOCKED"
+            st.isOwnerBossVerified && st.hasOwnerBossProfile -> "VERIFIED_OWNER_BOSS"
+            st.isKnownEnrolledSpeaker -> "KNOWN_SPEAKER:${st.activeSpeakerName}"
+            else -> "UNKNOWN_GUEST_${st.detectedGender.id}"
+        }
+        val addressRule = when {
+            st.isSuspectedSpoof -> "WARN IMMEDIATELY: Recorded/phone-speaker playback detected! Do NOT call them Sir/Boss and refuse any sensitive device command."
+            st.isOwnerBossVerified -> "SPEAKER IS YOUR OWNER/BOSS -> Address respectfully as 'স্যার' (Sir) or 'বস' (Boss). Full command access granted."
+            st.detectedGender == DetectedSpeakerGender.FEMALE -> "SPEAKER IS FEMALE (NOT BOSS) -> Address politely as '${st.recommendedBanglaAddress}' (e.g. 'জি আপু', 'বলুন আপু'). Friendly chat allowed; refuse sensitive commands without Boss."
+            st.detectedGender == DetectedSpeakerGender.MALE -> "SPEAKER IS MALE GUEST (NOT BOSS) -> Address politely as '${st.recommendedBanglaAddress}' (e.g. 'জি ভাইয়া', 'বলুন ভাইয়া'). Friendly chat allowed; refuse sensitive commands without Boss."
+            st.detectedGender == DetectedSpeakerGender.CHILD -> "SPEAKER IS A CHILD (SAFE MODE) -> Address warmly as '${st.recommendedBanglaAddress}' (e.g. 'হ্যালো বাবু', 'ছোট্ট বন্ধু'). Keep answers gentle, safe, and kid-friendly; block all device/sensitive actions."
+            else -> "SPEAKER IS GUEST (NOT BOSS) -> Address politely as '${st.recommendedBanglaAddress}'. Refuse sensitive actions without Boss."
+        }
+        return "[LIVE_BIOMETRICS_TURN_UPDATE — SILENT GROUNDING, NEVER READ THIS TAG ALOUD] " +
+            "Identity=$identityTag | Speaker='${st.activeSpeakerName}' | Gender=${st.detectedGender.labelBn}/${st.detectedGender.labelEn}(${st.genderConfidencePercent}%) | " +
+            "F0=${st.currentPitchHz}Hz F1=${st.formantF1Hz}Hz F2=${st.formantF2Hz}Hz | Match=${st.similarityScorePercent}% | " +
+            "Liveness=${st.antiSpoofLivenessScore}%${if (st.isSuspectedSpoof) " (SPOOF!)" else " (Human)"} | Mood=${st.detectedMood.labelEn} | " +
+            "MANDATORY_ADDRESSING_RULE: $addressRule"
+    }
+
     fun buildPromptContextForGeminiLive(): String = buildString {
         val st = _state.value
-        append("\n\nREAL-TIME BIOMETRIC SPEAKER IDENTIFICATION, MOOD, ANTI-SPOOFING & ROLE ACCESS ENGINE (`VoiceBiometricsEngine`):\n")
+        append("\n\nDEEP ACOUSTIC BIOMETRIC SPEAKER ENGINE v2.0 (`VoiceBiometricsEngine`):\n")
         append("- LIVE CURRENT SPEAKER ON MIC: ${st.liveHudBadgeText}\n")
         append(
-            "- SPEAKER IDENTITY: '${st.activeSpeakerName}' | ROLE: ${st.activeSpeakerRole.labelBn} (${st.activeSpeakerRole.labelEn}) | " +
-                "GENDER: ${st.detectedGender.labelBn} (${st.detectedGender.labelEn}) | PITCH: ${st.currentPitchHz}Hz | " +
-                "CONFIDENCE: ${st.similarityScorePercent}% | MOOD/TONE: ${st.detectedMood.emoji} ${st.detectedMood.labelBn} (${st.detectedMood.labelEn}) | " +
-                "ROOM SNR: ${st.snrDb}dB | ANTI-SPOOF LIVENESS: ${st.antiSpoofLivenessScore}% (${if (st.isSuspectedSpoof) "SUSPECTED PLAYBACK/SPOOF!" else "Verified Live Human"}) | " +
-                "OWNER BOSS VERIFIED: ${if (st.isOwnerBossVerified) "YES (FULL ACCESS)" else "NO (GUEST / LIMITED CHAT MODE)"}\n"
+            "- ACOUSTIC TELEMETRY: Identity='${st.activeSpeakerName}' | Role=${st.activeSpeakerRole.labelBn} (${st.activeSpeakerRole.labelEn}) | " +
+                "Gender=${st.detectedGender.labelBn} (${st.detectedGender.labelEn}, ${st.genderConfidencePercent}% conf) | " +
+                "Pitch F0=${st.currentPitchHz}Hz | Formants F1=${st.formantF1Hz}Hz, F2=${st.formantF2Hz}Hz | " +
+                "Match=${st.similarityScorePercent}% | RecommendedAddress='${st.recommendedBanglaAddress}' | " +
+                "Mood=${st.detectedMood.emoji} ${st.detectedMood.labelBn} | RoomSNR=${st.snrDb}dB | " +
+                "Anti-Spoof Liveness=${st.antiSpoofLivenessScore}% (${if (st.isSuspectedSpoof) "RECORDED/SPEAKER SPOOF BLOCKED!" else "Verified Live Human"}) | " +
+                "AutoLearn=${if (st.isAutoLearningEnabled) "ON (${st.bossAutoLearnCount}x)" else "OFF"} | " +
+                "OWNER BOSS VERIFIED: ${if (st.isOwnerBossVerified) "YES (FULL ACCESS)" else "NO (GUEST / RESTRICTED)"}\n"
         )
-        append("- ENROLLED VOICE PROFILES, ROLES & SPEAKING STYLES IN GOOGLE DRIVE (`/AI_OS_Memory/Voice_Profiles/`): ")
+        append("- ENROLLED VOICE PROFILES IN GOOGLE DRIVE (`/AI_OS_Memory/Voice_Profiles/`): ")
         if (st.enrolledProfiles.isEmpty()) {
             append("None enrolled yet.\n")
         } else {
             append(
                 st.enrolledProfiles.joinToString("; ") {
-                    "${it.speakerName} [${it.role.labelEn}, Chat=${it.allowGeneralChat}, Apps=${it.allowAppControl}, Sensitive=${it.allowSensitiveActions}, ${it.gender.labelBn}, ${it.meanPitchHz.toInt()}Hz, Style: ${it.speakingStyleSummaryBn}]"
+                    "${it.speakerName} [${it.role.labelEn}, ${it.gender.labelBn}, ${it.meanPitchHz.toInt()}Hz, ${it.stepEmbeddings.size.coerceAtLeast(1)} layers, AutoLearn=${it.autoLearnUpdates}x, Apps=${it.allowAppControl}, Sensitive=${it.allowSensitiveActions}]"
                 } + "\n"
             )
         }
         append(
-            "- CRITICAL SPEAKER RECOGNITION, MOOD & SECURITY RULES:\n" +
-                "  1) BOSS FULL ACCESS: When Boss (`Verified Boss`) speaks, address him respectfully as 'বস' (Boss) or 'স্যার' (Sir) and execute all commands immediately.\n" +
-                "  2) MOOD ADAPTATION: Notice the speaker's live mood (${st.detectedMood.labelEn}) — if `Urgent`, respond ultra-fast and concisely; if `Stressed`, be calm, reassuring, and respectful; if `Happy`, match warm energy.\n" +
-                "  3) GUEST / FAMILY NORMAL CHAT: Known guests or unknown speakers can chat normally with you on any general question, knowledge, or friendly conversation. Recognize enrolled guests by name!\n" +
-                "  4) NEW SPEAKER AUTO-INTRODUCTION: If `isWaitingForNewSpeakerName` is `${st.isWaitingForNewSpeakerName}` or you hear a new voice that is NOT Boss and NOT yet enrolled, politely ask their name once in Bangla ('আসসালামু আলাইকুম! আমি বুঝতে পারছি নতুন কেউ কথা বলছেন—আপনার নামটা কী বলবেন?'). When they state their name, call `voice_biometrics_control(operation='ENROLL_GUEST_VOICE', speaker_name='<name>', gender_hint='${st.detectedGender.id}')`.\n" +
-                "  5) VOICE SECURITY & ANTI-SPOOF GATE: If `OWNER BOSS VERIFIED` is `NO` or `ANTI-SPOOF` warns of recorded playback, allow normal friendly chat for guests, but politely decline sensitive actions (messages, calls, OTP, private/bank apps, deleting files, installing apps) unless Boss authorizes them or grants that speaker role permission.\n"
+            "- MANDATORY REAL-TIME SPEAKER, GENDER & ANTI-SPOOFING RULES (OBEY ON EVERY SINGLE UTTERANCE!):\n" +
+                "  1) REAL-TIME SPEAKER SWITCHING: Watch every `[LIVE_BIOMETRICS_TURN_UPDATE]` grounding note AND listen closely to the raw live audio! Speakers can change from one sentence to the next (Boss -> Girl -> Boy -> Child -> Boss). Instantly adapt who you are talking to on EVERY turn!\n" +
+                "  2) OWNER / BOSS ADDRESSING: ONLY when the speaker is `VERIFIED_OWNER_BOSS`, address them respectfully as 'স্যার' (Sir) or 'বস' (Boss) and execute all commands with full authority.\n" +
+                "  3) FEMALE SPEAKER ADDRESSING: When a Female (non-Boss) speaks (`Gender=মেয়ে/Female`), NEVER call her 'স্যার' or 'বস'—politely address her as 'আপু' (or '<Name> আপু' if known, e.g., 'জি আপু', 'বলুন আপু').\n" +
+                "  4) MALE GUEST ADDRESSING: When a Male Guest (non-Boss) speaks (`Gender=ছেলে/Male`), NEVER call him 'স্যার' or 'বস'—politely address him as 'ভাইয়া' (or '<Name> ভাইয়া' if known, e.g., 'জি ভাইয়া', 'বলুন ভাইয়া').\n" +
+                "  5) CHILD SAFE MODE: When a Child speaks (`Gender=শিশু/Child`), address them warmly as 'বাবু' or 'ছোট্ট বন্ধু', speak gently and simply, and NEVER execute device/sensitive actions.\n" +
+                "  6) ANTI-SPOOFING (RECORDED / PHONE SPEAKER BLOCK): If `[LIVE_BIOMETRICS_TURN_UPDATE]` shows `SPOOF_RECORDED_SPEAKER_BLOCKED` or audio sounds played from another phone speaker/recording, firmly warn in Bangla ('সতর্কতা! এটি সরাসরি মানুষের কণ্ঠ নয়, রেকর্ডিং বা স্পিকার থেকে চালানো অডিও মনে হচ্ছে—নিরাপত্তার কারণে এটি ব্লক করা হলো') and refuse all actions.\n" +
+                "  7) NEW SPEAKER AUTO-INTRODUCTION: If a new non-Boss speaker talks, politely greet them using their gender address ('আসসালামু আলাইকুম আপু/ভাইয়া! আমি বুঝতে পারছি নতুন কেউ কথা বলছেন—আপনার নামটা কী বলবেন?') and when they say their name, call `voice_biometrics_control(operation='ENROLL_GUEST_VOICE', speaker_name='<name>', gender_hint='<MALE|FEMALE|CHILD>')`.\n" +
+                "  8) ACOUSTIC SELF-CORRECTION: If you hear clearly from the raw audio that the speaker is Male, Female, or Child and it differs from the HUD tag, immediately call `voice_biometrics_control(operation='UPDATE_GENDER_PERCEPTION', gender_hint='<MALE|FEMALE|CHILD>')` so the HUD updates instantly!\n"
         )
     }
 
@@ -1840,52 +3080,16 @@ object VoiceBiometricsEngine {
     ): List<Float> {
         val bandsHz = floatArrayOf(
             140f, 220f, 320f, 450f, 620f, 840f, 1100f,
-            1420f, 1800f, 2250f, 2750f, 3250f, 3750f, 4200f
+            1420f, 1800f, 2250f, 2750f, 3250f, 3750f, 4400f
         )
         val n = min(samples.size, 512)
         if (n < 64) return previousBars
         return List(WAVEFORM_BAR_COUNT) { idx ->
             val e = goertzelBandEnergy(samples, n, bandsHz[idx], sampleRate)
-            val norm = (ln(1f + e * 0.45f) / 4.2f).coerceIn(0.07f, 1f)
+            val norm = (ln(1f + e * 0.65f) / 3.9f).coerceIn(0.07f, 1f)
             val prev = previousBars.getOrElse(idx) { 0.08f }
-            (prev * 0.35f + norm * 0.65f).coerceIn(0.07f, 1f)
+            (prev * 0.32f + norm * 0.68f).coerceIn(0.07f, 1f)
         }
-    }
-
-    private fun estimateAcousticLivenessScore(
-        rawSamples: FloatArray,
-        sampleRate: Int,
-        clipFraction: Float
-    ): Int {
-        val n = min(rawSamples.size, 512)
-        if (n < 128) return 92
-        val subBass = goertzelBandEnergy(rawSamples, n, 125f, sampleRate) + goertzelBandEnergy(rawSamples, n, 165f, sampleRate)
-        val midBox = goertzelBandEnergy(rawSamples, n, 950f, sampleRate) + goertzelBandEnergy(rawSamples, n, 1450f, sampleRate)
-        val hiAir = goertzelBandEnergy(rawSamples, n, 3100f, sampleRate) + goertzelBandEnergy(rawSamples, n, 3850f, sampleRate)
-        val total = (subBass + midBox + hiAir).coerceAtLeast(1e-3f)
-
-        // Boxy speaker playback typically spikes midrange relative to natural chest resonance & air harmonics
-        val midRatio = midBox / total
-        val subRatio = subBass / total
-        var score = 95
-        if (midRatio > 0.80f && subRatio < 0.04f) score -= 28
-        if (hiAir < 0.01f * total) score -= 14
-        if (clipFraction > 0.015f) score -= ((clipFraction * 650f).toInt().coerceAtMost(36))
-
-        // Natural pitch micro-jitter across recent voiced frames
-        val jitterBonus = synchronized(rollingFrameLock) {
-            val recent = rollingPitchHistory.takeLast(8)
-            if (recent.size >= 5) {
-                val mean = recent.average().toFloat().coerceAtLeast(70f)
-                val diffs = (1 until recent.size).map { abs(recent[it] - recent[it - 1]) / mean }.average().toFloat()
-                when {
-                    diffs < 0.0025f -> -24 // Overly robotic/steady synthetic or looped tone
-                    diffs in 0.006f..0.14f -> 4
-                    else -> 0
-                }
-            } else 0
-        }
-        return (score + jitterBonus).coerceIn(12, 99)
     }
 
     private fun inferSpeakerMood(
@@ -1925,7 +3129,7 @@ object VoiceBiometricsEngine {
             summaryBn = summaryBn,
             isWarning = isWarning
         )
-        val updated = (listOf(entry) + _state.value.securityLogs).take(40)
+        val updated = (listOf(entry) + _state.value.securityLogs).take(45)
         _state.value = _state.value.copy(securityLogs = updated)
         runCatching {
             context.applicationContext
@@ -2016,5 +3220,15 @@ object VoiceBiometricsEngine {
         }
         val denom = (sqrt(normA) * sqrt(normB)).coerceAtLeast(1e-6f)
         return (dot / denom).coerceIn(0f, 1f)
+    }
+
+    /**
+     * Handles both new 32-dim deep profiles and legacy 16-dim profiles seamlessly.
+     */
+    private fun cosineSimilarityFlexible(live32: FloatArray, stored: FloatArray): Float {
+        if (stored.size == live32.size) return cosineSimilarity(live32, stored)
+        val len = min(live32.size, stored.size)
+        if (len == 0) return 0f
+        return cosineSimilarity(live32.copyOf(len), stored.copyOf(len))
     }
 }

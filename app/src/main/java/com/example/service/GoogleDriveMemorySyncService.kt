@@ -100,11 +100,16 @@ data class GoogleDriveSyncState(
         "Media_Screenshots",
         "Cloud_Bots",
         "Voice_Profiles",
-        "Master_Backups"
+        "Master_Backups",
+        "Terminal_Logs",
+        "Agent_Runs"
     ),
     val driveQuotaSummary: String = "",
     val isSyncing: Boolean = false,
     val zeroPhoneStorageImpactMode: Boolean = true,
+    val strictDriveOnlyMode: Boolean = true,
+    val localMobileFootprintBytes: Long = 0L,
+    val lastLocalPurgeReportBn: String = "",
     val backedUpMemoriesCount: Int = 0,
     val backedUpConversationsCount: Int = 0,
     val backedUpScreenshotsAndFilesCount: Int = 0,
@@ -178,6 +183,8 @@ object GoogleDriveMemorySyncService {
     const val SUBFOLDER_CLOUD_BOTS = "Cloud_Bots"
     const val SUBFOLDER_VOICE_PROFILES = "Voice_Profiles"
     const val SUBFOLDER_BACKUPS = "Master_Backups"
+    const val SUBFOLDER_TERMINAL_LOGS = "Terminal_Logs"
+    const val SUBFOLDER_AGENT_RUNS = "Agent_Runs"
 
     private const val MASTER_BACKUP_FILE = "AI_OS_Master_Backup.json"
     private const val VOICE_PROFILES_FILE = "All_Enrolled_Voice_Profiles.json"
@@ -190,7 +197,9 @@ object GoogleDriveMemorySyncService {
         SUBFOLDER_MEDIA,
         SUBFOLDER_CLOUD_BOTS,
         SUBFOLDER_VOICE_PROFILES,
-        SUBFOLDER_BACKUPS
+        SUBFOLDER_BACKUPS,
+        SUBFOLDER_TERMINAL_LOGS,
+        SUBFOLDER_AGENT_RUNS
     )
 
     private const val DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
@@ -2240,9 +2249,16 @@ object GoogleDriveMemorySyncService {
                     lastSyncStatusBn = status
                 )
             }
-            val spoken = "জি বস, আপনার গুগল ড্রাইভের AI_OS_Memory ব্রেইন আপ-টু-ডেট: ${st.backedUpMemoriesCount}টি মেমোরি ও চ্যাট ইতিহাস নিরাপদে সেভ আছে" +
+            // Strict 100% Google Drive-Only mode: once everything is safely uploaded, automatically wipe legacy local data!
+            if (_state.value.strictDriveOnlyMode && failures == 0 && _state.value.pendingUploadsCount == 0) {
+                purgeAllLocalMobileDataStrictly(appCtx, syncBeforePurge = false)
+            } else {
+                val foot = measureLocalMobileFootprintBytes(appCtx)
+                _state.update { it.copy(localMobileFootprintBytes = foot) }
+            }
+            val spoken = "জি বস, আপনার গুগল ড্রাইভের AI_OS_Memory ব্রেইন আপ-টু-ডেট: ${st.backedUpMemoriesCount}টি মেমোরি ও চ্যাট ইতিহাস ড্রাইভে নিরাপদে সেভ আছে" +
                 (if (pull.notes > 0) ", ড্রাইভ থেকে ${pull.notes}টি পুরনো মেমোরি ফিরিয়ে এনেছি" else "") +
-                (if (st.pendingUploadsCount > 0) ", ${st.pendingUploadsCount}টি আইটেম নেট ফিরলে নিজে থেকে আপলোড হবে" else "") + "।"
+                (if (_state.value.strictDriveOnlyMode && failures == 0) " এবং মোবাইলের পুরোনো লোকাল ডাটা পরিষ্কার করা হয়েছে (0 B Local)।" else "।")
             finish(spoken)
         } catch (e: Exception) {
             _state.update {
@@ -2393,6 +2409,272 @@ object GoogleDriveMemorySyncService {
             }
         }
         return freed
+    }
+
+    /**
+     * Measures the current residual local mobile storage footprint of legacy app caches/brain files/code artifacts.
+     */
+    fun measureLocalMobileFootprintBytes(context: Context): Long {
+        val appCtx = context.applicationContext
+        var total = 0L
+        fun dirSize(f: File?): Long {
+            if (f == null || !f.exists()) return 0L
+            if (f.isFile) return f.length()
+            var sum = 0L
+            f.listFiles()?.forEach { sum += dirSize(it) }
+            return sum
+        }
+        runCatching { total += dirSize(File(appCtx.filesDir, "brain")) }
+        runCatching { total += dirSize(File(appCtx.filesDir, "archer")) }
+        runCatching {
+            val pubDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            total += dirSize(File(pubDownloads, "archer"))
+        }
+        runCatching { total += dirSize(appCtx.cacheDir) }
+        return total.coerceAtLeast(0L)
+    }
+
+    fun refreshLocalFootprintMetric(context: Context) {
+        val bytes = measureLocalMobileFootprintBytes(context)
+        _state.update { it.copy(localMobileFootprintBytes = bytes) }
+    }
+
+    /**
+     * 100% Google Drive-Only Zero Mobile Storage Cleaner:
+     * Safely syncs any pending items to Google Drive first (when connected & requested), then purges
+     * local Room tables, `files/brain/`, `files/archer/`, `Download/archer/` app artifacts, and cache files.
+     * Keeps ONLY minimal OAuth account identity metadata so Google Drive auto-reconnect keeps working.
+     */
+    suspend fun purgeAllLocalMobileDataStrictly(
+        context: Context,
+        syncBeforePurge: Boolean = true
+    ): String = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext
+        ensureInit(appCtx)
+
+        if (syncBeforePurge && isDriveConnected(appCtx)) {
+            runCatching { syncAllAppDataToDriveNow(appCtx, speakResult = false) }
+        }
+
+        var freedBytes = 0L
+        var deletedFilesCount = 0
+
+        fun wipeDirContents(dir: File?) {
+            if (dir == null || !dir.exists()) return
+            dir.listFiles()?.forEach { child ->
+                if (child.isDirectory) {
+                    wipeDirContents(child)
+                    runCatching { child.delete() }
+                } else {
+                    val len = child.length()
+                    if (runCatching { child.delete() }.getOrDefault(false)) {
+                        freedBytes += len
+                        deletedFilesCount++
+                    }
+                }
+            }
+        }
+
+        // 1. Wipe local brain & pending disk folders
+        runCatching { wipeDirContents(File(appCtx.filesDir, "brain")) }
+        runCatching { wipeDirContents(File(appCtx.filesDir, "archer")) }
+        // 2. Wipe app-written Download/archer local artifacts
+        runCatching {
+            val pubDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            wipeDirContents(File(pubDownloads, "archer"))
+        }
+        // 3. Wipe cache files
+        runCatching { wipeDirContents(appCtx.cacheDir) }
+        // 4. Wipe local Room database tables (everything lives in Google Drive + RAM now)
+        runCatching {
+            val db = AgentDatabase.getInstance(appCtx)
+            db.commandHistoryDao().clearAll()
+            db.agentMemoryNoteDao().clearAllNotes()
+        }
+
+        val remainingBytes = measureLocalMobileFootprintBytes(appCtx)
+        val freedLabel = formatHumanBytes(freedBytes)
+        val reportBn = "☁️ 100% Drive-Only সচল — মোবাইলের পুরোনো ${deletedFilesCount}টি লোকাল ফাইল ও ডাটাবেস ক্যাশ ($freedLabel) মুছে ফেলা হয়েছে (Local: ${formatHumanBytes(remainingBytes)})।"
+        _state.update {
+            it.copy(
+                strictDriveOnlyMode = true,
+                zeroPhoneStorageImpactMode = true,
+                localMobileFootprintBytes = remainingBytes,
+                freedLocalCacheBytes = it.freedLocalCacheBytes + freedBytes,
+                lastLocalPurgeReportBn = reportBn
+            )
+        }
+        reportBn
+    }
+
+    fun formatHumanBytes(bytes: Long): String = when {
+        bytes <= 0L -> "0 B"
+        bytes < 1024L -> "$bytes B"
+        bytes < 1024L * 1024L -> "${bytes / 1024L} KB"
+        else -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    //  DIRECT CLOUD-ONLY FILE OPERATIONS FOR AUTONOMOUS AGENT BRAIN & BUILT-IN TERMINAL
+    // ---------------------------------------------------------------------------------------------
+
+    suspend fun listCloudFilesInSubFolder(
+        context: Context,
+        subFolderName: String = "",
+        query: String = "",
+        limit: Int = 25
+    ): List<DriveCloudMemoryItem> = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext
+        ensureInit(appCtx)
+        if (!isDriveConnected(appCtx)) return@withContext emptyList()
+        if (getAccessToken(appCtx) == null) return@withContext emptyList()
+
+        val parentClause = if (subFolderName.isNotBlank()) {
+            val folderId = ensureSubFolderId(appCtx, subFolderName) ?: return@withContext emptyList()
+            "'$folderId' in parents and "
+        } else {
+            ""
+        }
+        val queryClause = if (query.isNotBlank()) {
+            " and (name contains '${qEsc(query)}' or fullText contains '${qEsc(query)}')"
+        } else {
+            ""
+        }
+        val q = "${parentClause}trashed = false and mimeType != 'application/vnd.google-apps.folder'$queryClause"
+        val found = listFiles(appCtx, q, orderBy = "modifiedTime desc", pageSize = limit, maxPages = 1)
+            .orEmpty()
+
+        val items = found.map { f ->
+            DriveCloudMemoryItem(
+                fileId = f.optString("id"),
+                name = f.optString("name"),
+                mimeType = f.optString("mimeType"),
+                description = f.optString("description"),
+                createdTime = f.optString("modifiedTime").ifBlank { f.optString("createdTime") },
+                snippetText = f.optString("description").ifBlank { f.optString("name") },
+                webViewLink = f.optString("webViewLink"),
+                subFolderName = subFolderName.ifBlank { AI_OS_MEMORY_FOLDER_NAME }
+            )
+        }
+        if (items.isNotEmpty()) {
+            _state.update { it.copy(recentCloudFiles = items.take(15)) }
+        }
+        items
+    }
+
+    suspend fun readCloudTextFile(
+        context: Context,
+        fileNameOrId: String,
+        subFolderName: String = ""
+    ): Pair<String, String>? = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext
+        ensureInit(appCtx)
+        if (!isDriveConnected(appCtx) || getAccessToken(appCtx) == null) return@withContext null
+
+        val target = fileNameOrId.trim()
+        if (target.isBlank()) return@withContext null
+
+        // First try matching by name inside target subfolder or anywhere in Drive
+        val folderFilter = if (subFolderName.isNotBlank()) {
+            val fid = ensureSubFolderId(appCtx, subFolderName)
+            if (fid != null) "'$fid' in parents and " else ""
+        } else ""
+
+        val byName = listFiles(
+            appCtx,
+            "${folderFilter}trashed = false and mimeType != 'application/vnd.google-apps.folder' and name = '${qEsc(target)}'",
+            orderBy = "modifiedTime desc",
+            pageSize = 3,
+            maxPages = 1
+        ).orEmpty().firstOrNull()
+            ?: listFiles(
+                appCtx,
+                "trashed = false and mimeType != 'application/vnd.google-apps.folder' and name contains '${qEsc(target)}'",
+                orderBy = "modifiedTime desc",
+                pageSize = 3,
+                maxPages = 1
+            ).orEmpty().firstOrNull()
+
+        if (byName != null) {
+            val id = byName.optString("id")
+            val name = byName.optString("name", target)
+            val text = downloadText(appCtx, id) ?: return@withContext null
+            return@withContext name to text
+        }
+
+        // Fallback: treat target directly as a Google Drive File ID
+        val directText = downloadText(appCtx, target) ?: return@withContext null
+        target to directText
+    }
+
+    /**
+     * Writes text/code/log directly from RAM to Google Drive without creating ANY file on mobile storage!
+     */
+    suspend fun writeCloudTextFile(
+        context: Context,
+        subFolderName: String,
+        fileName: String,
+        content: String,
+        description: String = "Archer Autonomous Cloud File"
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext
+        ensureInit(appCtx)
+        if (!isDriveConnected(appCtx) || getAccessToken(appCtx) == null) {
+            return@withContext false to "Google Drive কানেক্ট করা নেই — ফাইলটি র‍্যামে আছে, Drive কানেক্ট করলেই সরাসরি ক্লাউডে সেভ হবে।"
+        }
+        val cleanFolder = subFolderName.ifBlank { SUBFOLDER_CODE }
+        val cleanName = safeName(fileName)
+        val fileId = uploadBytes(
+            ctx = appCtx,
+            sub = cleanFolder,
+            fileName = cleanName,
+            mime = guessMimeType(cleanName),
+            bytes = content.toByteArray(Charsets.UTF_8),
+            description = description
+        )
+        if (fileId != null) {
+            _state.update {
+                it.copy(
+                    backedUpScreenshotsAndFilesCount = it.backedUpScreenshotsAndFilesCount + 1,
+                    lastSyncStatusBn = "☁️ সরাসরি Drive-এ সেভ হয়েছে: /$AI_OS_MEMORY_FOLDER_NAME/$cleanFolder/$cleanName"
+                )
+            }
+            true to "☁️ সরাসরি Google Drive-এ সেভ হয়েছে: /$AI_OS_MEMORY_FOLDER_NAME/$cleanFolder/$cleanName (0 B মোবাইল স্টোরেজ)"
+        } else {
+            false to "Google Drive আপলোড ব্যর্থ হয়েছে: ${_state.value.lastErrorBn}"
+        }
+    }
+
+    suspend fun deleteCloudFileToTrash(
+        context: Context,
+        fileNameOrId: String,
+        subFolderName: String = ""
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext
+        ensureInit(appCtx)
+        if (!isDriveConnected(appCtx) || getAccessToken(appCtx) == null) {
+            return@withContext false to "Google Drive কানেক্ট করা নেই।"
+        }
+        val target = fileNameOrId.trim()
+        val folderFilter = if (subFolderName.isNotBlank()) {
+            val fid = ensureSubFolderId(appCtx, subFolderName)
+            if (fid != null) "'$fid' in parents and " else ""
+        } else ""
+        val found = listFiles(
+            appCtx,
+            "${folderFilter}trashed = false and name = '${qEsc(target)}'",
+            pageSize = 3,
+            maxPages = 1
+        ).orEmpty().firstOrNull()
+
+        val idToTrash = found?.optString("id")?.takeIf { it.isNotBlank() } ?: target
+        val displayName = found?.optString("name")?.takeIf { it.isNotBlank() } ?: target
+        val ok = trashFile(appCtx, idToTrash)
+        if (ok) {
+            true to "🗑️ '$displayName' Google Drive Trash-এ সরানো হয়েছে।"
+        } else {
+            false to "'$displayName' Google Drive থেকে মুছতে পারিনি।"
+        }
     }
 
     fun openOrShareToGoogleDriveApp(

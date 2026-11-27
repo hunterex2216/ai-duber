@@ -210,15 +210,15 @@ fun MemoryAndPlatformIdsSheet(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             contentPadding = PaddingValues(bottom = 18.dp)
         ) {
-            // TAB 1: SMART MEMORY & AI AUTO-FILTER + 5TB GOOGLE DRIVE SYNC
+            // TAB 1: SMART MEMORY & AI AUTO-FILTER + GOOGLE DRIVE CLOUD BRAIN SYNC
             if (activeMemoryTab == "SMART_MEM") {
                 item {
                     PremiumSectionCard(
-                        title = "☁️ 5TB Google Drive + SQLite Hybrid Memory (AI_OS_Memory)",
-                        subtitle = "লোকাল SQLite ফাস্ট স্টার্টআপ + 5TB Google Drive REST API v3 অটো-ব্যাকআপ (ফোনের মেইন স্টোরেজ ১০০% ফ্রি)",
+                        title = "☁️ Google Drive Cloud Brain + SQLite Hybrid Memory",
+                        subtitle = "লোকাল SQLite ফাস্ট স্টার্টআপ + Google Drive REST API v3 (/AI_OS_Memory) অটো-ব্যাকআপ",
                         icon = Icons.Default.Memory,
                         accentColor = CyberCyan,
-                        badgeText = if (driveState.isConnected) "5TB CONNECTED" else "LINK GMAIL"
+                        badgeText = if (driveState.isConnected) "DRIVE SYNCED" else "LINK GMAIL"
                     ) {
                         Text(
                             text = driveState.lastSyncStatusBn,
@@ -228,13 +228,13 @@ fun MemoryAndPlatformIdsSheet(
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "ব্যাকআপ স্ট্যাটাস (/${driveState.driveFolderName}): মেমোরি ${driveState.backedUpMemoriesCount}টি • কথোপকথন ${driveState.backedUpConversationsCount}টি • কোড/ফাইল ${driveState.backedUpScreenshotsAndFilesCount}টি • বড় ZIP প্যাকেজ ${driveState.backedUpZipPackagesCount}টি",
+                            text = "ব্যাকআপ স্ট্যাটাস (/${driveState.driveFolderName}): মেমোরি ${driveState.backedUpMemoriesCount}টি • কথোপকথন ${driveState.backedUpConversationsCount}টি • ফাইল ও স্ক্রিনশট ${driveState.backedUpScreenshotsAndFilesCount}টি • ব্যাকআপ প্যাকেজ ${driveState.backedUpZipPackagesCount}টি",
                             color = Color(0xFFB8D4F2),
                             fontSize = 10.5.sp
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "📂 অটো সাব-ফোল্ডার: /Memories • /Conversations • /Voice_Profiles • /Argon4_Code • /ZIP_Packages • /Media_Screenshots • /Cloud_Bots • /Master_Backups",
+                            text = "📂 ক্লাউড ব্রেইন ফোল্ডার: /Memories • /Conversations • /Voice_Profiles • /Media_Screenshots • /Master_Backups",
                             color = CyberCyan,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Medium
@@ -247,13 +247,13 @@ fun MemoryAndPlatformIdsSheet(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "🛡️ মেইন ফোন স্টোরেজ জিরো-ইফেক্ট মোড (Zero Storage Impact)",
+                                    text = "🛡️ ক্লাউড-ফার্স্ট স্টোরেজ মোড (Zero Storage Impact)",
                                     color = Color.White,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 11.5.sp
                                 )
                                 Text(
-                                    text = "সব মেমোরি, স্ক্রিনশট ও ফাইল সরাসরি RAM থেকে 5TB Google Drive-এ যাবে",
+                                    text = "সব মেমোরি, স্ক্রিনশট ও ফাইল সরাসরি আপনার Google Drive ক্লাউড ব্রেইনে সিঙ্ক হবে",
                                     color = MatrixGreen,
                                     fontSize = 10.sp
                                 )
@@ -1376,36 +1376,34 @@ fun SoulAndMusicWakeSheet(
     onSaveCustomPersonality: (String) -> Unit = {},
     onToggleProactiveAlerts: (Boolean) -> Unit = {},
     onStartProactiveWatch: (String, Int, String) -> Unit = { _, _, _ -> },
-    onCancelProactiveWatch: (String) -> Unit = {}
+    onCancelProactiveWatch: (String) -> Unit = {},
+    onRunSmartRoutine: (String) -> Unit = {}
 ) {
-    val context = LocalContext.current
-    val offlineStudioState by OfflineStudioAssetEngine.state.collectAsState()
-    LaunchedEffect(Unit) {
-        OfflineStudioAssetEngine.inspectBundledAssets(context)
-    }
+    val routinesState by com.example.service.SmartRoutinesEngine.state.collectAsState()
 
     var greetingText by rememberSaveable { mutableStateOf(sentinelState.bossGreeting) }
     var customPersonaInput by rememberSaveable(customPersonalityPrompt) { mutableStateOf(customPersonalityPrompt) }
     var quickTimerMinutes by rememberSaveable { mutableStateOf("10") }
     var quickWatchKeyword by rememberSaveable { mutableStateOf("লোডিং বা ডাউনলোড শেষ") }
     var voiceFilterMode by rememberSaveable { mutableStateOf("ALL") } // "ALL", "FEMALE", "MALE"
-    var activeSoulTab by rememberSaveable { mutableStateOf("VOICES") }
+    var activeSoulTab by rememberSaveable { mutableStateOf("ROUTINES") }
 
     val soulTabs = remember {
         listOf(
-            "VOICES" to "👩 ১৬টি ভয়েস",
-            "PERSONA" to "🧠 পার্সোনালিটি",
+            "ROUTINES" to "⚡ স্মার্ট রুটিন",
             "PROACTIVE" to "⏰ প্রো-অ্যাকটিভ",
+            "VOICES" to "🎙️ ১৬টি ভয়েস",
+            "PERSONA" to "🧠 পার্সোনালিটি",
             "WAKE_GUARD" to "🛡️ ওয়েক গার্ড"
         )
     }
 
     PremiumModalShell(
-        badgeText = "SOUL STUDIO",
-        title = "ভয়েস স্টুডিও ও পার্সোনালিটি",
+        badgeText = "ARCHER OS • ROUTINES & SOUL HUB",
+        title = "স্মার্ট রুটিন, অ্যালার্ট ও ভয়েস স্টুডিও",
         subtitle = "কণ্ঠ: ${activeVoicePreset.titleBn} • স্বভাব: ${activePersonality.titleBn}",
-        accentColor = RoseNeon,
-        secondaryAccent = CyberCyan,
+        accentColor = CyberCyan,
+        secondaryAccent = MatrixGreen,
         onClose = onClose,
         tabs = soulTabs,
         selectedTab = activeSoulTab,
@@ -1415,6 +1413,100 @@ fun SoulAndMusicWakeSheet(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             contentPadding = PaddingValues(bottom = 18.dp)
         ) {
+            // 0. Real Executable Android Smart Routines & Notification Auto-Assist
+            if (activeSoulTab == "ROUTINES") {
+                item {
+                    PremiumSectionCard(
+                        title = "⚡ অফিসিয়াল স্মার্ট রুটিন ও নোটিফিকেশন অটো-অ্যাসিস্ট",
+                        subtitle = "এক ট্যাপে বা মুখে বললেই রিয়েল অ্যান্ড্রয়েড অটোমেশন ও নোটিফিকেশন ব্রিফিং চলবে",
+                        icon = Icons.Default.AutoAwesome,
+                        accentColor = CyberCyan,
+                        badgeText = "${routinesState.routines.size} REAL ROUTINES"
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            routinesState.routines.forEach { routine ->
+                                val isRunning = routinesState.activeRoutineId == routine.id
+                                Surface(
+                                    color = OfficialSlateInner,
+                                    shape = RoundedCornerShape(14.dp),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isRunning) MatrixGreen else OfficialSlateBorder
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = routine.titleBn,
+                                                    color = OfficialTextPrimary,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                                Text(
+                                                    text = routine.subtitleBn,
+                                                    color = OfficialTextSecondary,
+                                                    fontSize = 11.sp,
+                                                    lineHeight = 15.sp
+                                                )
+                                            }
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            PremiumActionButton(
+                                                text = if (isRunning) "চলছে..." else "▶ চালু করুন",
+                                                primaryColor = if (isRunning) MatrixGreen else CyberCyan,
+                                                onClick = { onRunSmartRoutine(routine.id) },
+                                                testTag = "run_routine_${routine.id.lowercase()}"
+                                            )
+                                        }
+                                        Text(
+                                            text = routine.stepsPreview.joinToString("  →  "),
+                                            color = CyberCyan.copy(alpha = 0.85f),
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
+
+                            routinesState.lastExecution?.let { last ->
+                                Surface(
+                                    color = Color(0xFF0A1D2B),
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, MatrixGreen.copy(alpha = 0.6f)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(11.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = "✔ সর্বশেষ রুটিন রিপোর্ট (${last.routineId})",
+                                            color = MatrixGreen,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            text = last.summaryBn,
+                                            color = OfficialTextPrimary,
+                                            fontSize = 11.5.sp,
+                                            lineHeight = 16.sp
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // 1. Gemini Live Voice Studio (10 Female + 6 Male Voices in Luxury 2-Column Studio Cards)
             if (activeSoulTab == "VOICES") {
                 item {
@@ -1862,15 +1954,19 @@ fun SettingsAndPermissionsSheet(
     onToggleQuickSettingTile: (String, Boolean?) -> Unit = { _, _ -> },
     hasContactsAndCallPermission: Boolean = false,
     onRequestContactsAndCallPermission: () -> Unit = {},
-    onOpenCodingWorkspace: () -> Unit = {}
+    onOpenCodingWorkspace: () -> Unit = {},
+    onSpeakStatus: (String) -> Unit = {},
+    initialTab: String = "ABILITIES"
 ) {
     val context = LocalContext.current
     val touchFxEnabled by TouchEffectBus.enabled.collectAsState()
     val audioRouterState by com.example.service.UnifiedAudioRouterBus.state.collectAsState()
     val driveState by com.example.service.GoogleDriveMemorySyncService.state.collectAsState()
+    val bioState by com.example.service.VoiceBiometricsEngine.state.collectAsState()
+    var showFullBiometricsSheet by rememberSaveable { mutableStateOf(false) }
+    var biometricsSheetTab by rememberSaveable { mutableStateOf(0) }
 
     LaunchedEffect(Unit) {
-        OfflineStudioAssetEngine.inspectBundledAssets(context)
         com.example.service.UnifiedAudioRouterBus.init(context)
         com.example.service.GoogleDriveMemorySyncService.init(context)
     }
@@ -1878,23 +1974,32 @@ fun SettingsAndPermissionsSheet(
     var apiKeyInput by rememberSaveable(geminiApiKey) { mutableStateOf(geminiApiKey) }
     var apiKeyStatusHint by rememberSaveable { mutableStateOf("") }
     var customRuleDraft by rememberSaveable(persistentUserRule) { mutableStateOf(persistentUserRule) }
-    var activeSettingsTab by rememberSaveable { mutableStateOf("ABILITIES") }
+    var activeSettingsTab by rememberSaveable(initialTab) { mutableStateOf(initialTab) }
 
     val settingsTabs = remember {
         listOf(
             "ABILITIES" to "🤖 এআই অ্যাবিলিটি",
-            "API_KEY" to "🔑 এপিআই কি (Key)",
+            "BIOMETRICS" to "🛡️ বায়োমেট্রিক্স",
+            "API_KEY" to "🔑 এপিআই ও ড্রাইভ",
             "CONTROL" to "🎛️ কন্ট্রোল সেন্টার",
             "VOICE" to "🎙️ ভয়েস ও ভাষা",
             "SOUND" to "🔊 সাউন্ড মিক্সার",
-            "PERMS" to "🛡️ পারমিশন"
+            "PERMS" to "🔒 পারমিশন"
+        )
+    }
+
+    if (showFullBiometricsSheet) {
+        VoiceBiometricsDetailSheet(
+            initialTab = biometricsSheetTab,
+            onSpeakStatus = onSpeakStatus,
+            onDismiss = { showFullBiometricsSheet = false }
         )
     }
 
     PremiumModalShell(
         badgeText = "ARCHER OS • OFFICIAL SYSTEM SETTINGS",
-        title = "মেইন সেটিংস, কন্ট্রোল সেন্টার ও পারমিশন",
-        subtitle = "উপরের ট্যাবগুলোতে ট্যাপ করে সেটিংস পেইজ পরিবর্তন করুন • ব্যাটারি ${hardwareState.batteryPercent}%",
+        title = "মেইন সেটিংস, বায়োমেট্রিক্স ও পারমিশন",
+        subtitle = "ব্যাটারি ${hardwareState.batteryPercent}% • ব্যাকগ্রাউন্ড বায়োমেট্রিক্স ${if (bioState.hasOwnerBossProfile) "লকড ✓" else "স্ট্যান্ডবাই"}",
         accentColor = OfficialSkyBlue,
         secondaryAccent = OfficialEmerald,
         onClose = onClose,
@@ -1907,7 +2012,7 @@ fun SettingsAndPermissionsSheet(
             contentPadding = PaddingValues(bottom = 20.dp)
         ) {
             // =========================================================================
-            // PAGE 1 ("ABILITIES"): The 7 Ability Permission Switches + Studio Launchers
+            // PAGE 1 ("ABILITIES"): Core Agent Switches & Live Search
             // =========================================================================
             if (activeSettingsTab == "ABILITIES") {
                 item {
@@ -1918,37 +2023,113 @@ fun SettingsAndPermissionsSheet(
             }
 
             // =========================================================================
-            // PAGE 2 ("API_KEY"): Gemini API Key Setup + 5TB Google Drive Cloud Sync
+            // PAGE 1B ("BIOMETRICS"): Clean Background Voice Biometrics Control Center
+            // =========================================================================
+            if (activeSettingsTab == "BIOMETRICS") {
+                item {
+                    PremiumSectionCard(
+                        title = "🛡️ ডিপ ভয়েস বায়োমেট্রিক্স v2.0 ও স্পিকার গার্ড",
+                        subtitle = "মালিক (স্যার), ছেলে (ভাইয়া), মেয়ে (আপু), শিশু (বাবু) ও রেকর্ডেড স্পিকার রিয়েল-টাইমে শনাক্ত ও ব্লক করে",
+                        icon = Icons.Default.Security,
+                        accentColor = if (bioState.isSuspectedSpoof) com.example.ui.theme.PulseRose else if (bioState.hasOwnerBossProfile) OfficialEmerald else OfficialSkyBlue,
+                        badgeText = if (bioState.isSuspectedSpoof) "SPOOF BLOCKED" else if (bioState.hasOwnerBossProfile) "5-STEP LOCKED" else "SETUP READY"
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Surface(
+                                color = OfficialSlateInner,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, OfficialSlateBorder),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = "বক্তা: ${bioState.activeSpeakerName.ifBlank { "অপেক্ষমাণ" }} • ${bioState.detectedGender.labelBn} (${bioState.genderConfidencePercent}%) • সম্বোধন: ${bioState.recommendedBanglaAddress}",
+                                        color = OfficialTextPrimary,
+                                        fontSize = 11.8.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = "ম্যাচ: ${bioState.similarityScorePercent}% • Liveness: ${bioState.antiSpoofLivenessScore}% • অটো-লার্নিং: ${bioState.bossAutoLearnCount}x • প্রোফাইল: ${bioState.enrolledProfiles.size} টি",
+                                        color = OfficialTextSecondary,
+                                        fontSize = 10.8.sp
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                PremiumActionButton(
+                                    text = "🎙️ ক্যালিব্রেশন ও মিটার",
+                                    primaryColor = OfficialSkyBlue,
+                                    onClick = {
+                                        biometricsSheetTab = 0
+                                        showFullBiometricsSheet = true
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    testTag = "settings_open_biometrics_calibration_btn"
+                                )
+                                PremiumActionButton(
+                                    text = "👥 ভয়েস রোল ও পারমিশন",
+                                    primaryColor = OfficialEmerald,
+                                    isOutlined = true,
+                                    onClick = {
+                                        biometricsSheetTab = 1
+                                        showFullBiometricsSheet = true
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    testTag = "settings_open_biometrics_roles_btn"
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                PremiumActionButton(
+                                    text = "🛡️ নয়েজ ও অ্যান্টি-স্পুফ",
+                                    primaryColor = OfficialSkyBlue,
+                                    isOutlined = true,
+                                    onClick = {
+                                        biometricsSheetTab = 2
+                                        showFullBiometricsSheet = true
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
+                                PremiumActionButton(
+                                    text = "📋 সিকিউরিটি লগ",
+                                    primaryColor = OfficialEmerald,
+                                    isOutlined = true,
+                                    onClick = {
+                                        biometricsSheetTab = 3
+                                        showFullBiometricsSheet = true
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // =========================================================================
+            // PAGE 2 ("API_KEY"): Gemini API Key Setup + Real Google Drive Cloud Brain
             // =========================================================================
             if (activeSettingsTab == "API_KEY") {
                 item {
                     PremiumSectionCard(
-                        title = "🔑 Gemini API Key কনফিগারেশন",
+                        title = "🔑 Gemini 3.8 Live ও Multi-Step Brain API Key",
                         subtitle = if (geminiApiKey.isNotBlank()) {
-                            "কাস্টম প্রিমিয়াম API Key সক্রিয় (${geminiApiKey.take(10)}...) • Nano Banana ও Live API রেডি"
+                            "কাস্টম API Key সক্রিয় (${geminiApiKey.take(10)}...) • Gemini 3.8 Live ও মাল্টি-স্টেপ ব্রেইন রেডি"
                         } else {
                             "বিল্ট-ইন ক্লাউড AI সক্রিয় • নিজস্ব Gemini API Key (AIzaSy...) বসাতে নিচে পেস্ট করুন"
                         },
                         icon = Icons.Default.Key,
-                        accentColor = OfficialSkyBlue,
-                        headerTrailing = {
-                            FilledTonalButton(
-                                onClick = onOpenCodingWorkspace,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                colors = ButtonDefaults.filledTonalButtonColors(
-                                    containerColor = OfficialSlateInner,
-                                    contentColor = OfficialSkyBlue
-                                ),
-                                border = BorderStroke(1.dp, OfficialSkyBlue.copy(alpha = 0.5f)),
-                                modifier = Modifier
-                                    .height(34.dp)
-                                    .testTag("open_argon_coding_from_settings_btn")
-                            ) {
-                                Icon(Icons.Default.Code, contentDescription = null, modifier = Modifier.size(15.dp))
-                                Spacer(modifier = Modifier.width(5.dp))
-                                Text("কোডিং স্টুডিও", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                            }
-                        }
+                        accentColor = OfficialSkyBlue
                     ) {
                         OutlinedTextField(
                             value = apiKeyInput,
@@ -2062,18 +2243,18 @@ fun SettingsAndPermissionsSheet(
                     }
                 }
 
-                // 5TB Google Drive Cloud Memory & Backup Card right inside API_KEY tab
+                // Official Google Drive Cloud Brain Sync Card right inside API_KEY tab
                 item {
                     PremiumSectionCard(
-                        title = "☁️ 5TB Google Drive (AI_OS_Memory) ক্লাউড কানেকশন",
+                        title = "☁ Google Drive Cloud Brain (AI_OS_Memory)",
                         subtitle = if (driveState.isConnected) {
-                            "সংযুক্ত: ${driveState.linkedEmail} • ফোনের মেইন স্টোরেজে কোনো চাপ পড়বে না"
+                            "সংযুক্ত: ${driveState.linkedEmail} • অটো-ব্যাকআপ ও ক্লাউড মেমোরি সচল"
                         } else {
-                            "জিমেইল অ্যাকাউন্ট কানেক্ট করলে সব মেমোরি, ছবি ও ফাইল সরাসরি 5TB Google Drive-এ ব্যাকআপ হবে"
+                            "জিমেইল অ্যাকাউন্ট কানেক্ট করলে সব মেমোরি, রুটিন ও চ্যাট আপনার Google Drive-এ সিঙ্ক হবে"
                         },
                         icon = Icons.Default.Public,
                         accentColor = if (driveState.isConnected) OfficialEmerald else OfficialSkyBlue,
-                        badgeText = if (driveState.isConnected) "CONNECTED" else "5TB DRIVE"
+                        badgeText = if (driveState.isConnected) "CONNECTED" else "DRIVE BRAIN"
                     ) {
                         Text(
                             text = driveState.lastSyncStatusBn,
