@@ -101,6 +101,34 @@ enum class DetectedSpeakerMood(
     TIRED("TIRED", "নিচু / ধীর", "Quiet", "🌙")
 }
 
+enum class AntiSpoofMode(
+    val id: String,
+    val labelBn: String,
+    val descBn: String
+) {
+    SMART_BALANCED(
+        id = "SMART_BALANCED",
+        labelBn = "স্মার্ট ব্যালান্সড",
+        descBn = "আসল ভয়েস নিরাপদ, স্পিকার/রেকর্ডিং প্লেব্যাক ব্লক"
+    ),
+    WARN_ONLY(
+        id = "WARN_ONLY",
+        labelBn = "শুধু সতর্কতা",
+        descBn = "সন্দেহ হলে সতর্কবার্তা দেখাবে, কখনো আদেশ ব্লক করবেনা"
+    ),
+    HIGH_SECURITY(
+        id = "HIGH_SECURITY",
+        labelBn = "কঠোর শিল্ড",
+        descBn = "রেকর্ডেড বা স্পিকার সন্দেহ হলেই দ্রুত ব্লক করবে"
+    );
+
+    companion object {
+        fun fromId(raw: String?): AntiSpoofMode {
+            return entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: SMART_BALANCED
+        }
+    }
+}
+
 data class VoiceSecurityLogEntry(
     val id: String,
     val timestampFormatted: String,
@@ -158,7 +186,12 @@ data class EnrolledVoiceProfile(
     val allowGeneralChat: Boolean = true,
     val allowAppControl: Boolean = isOwnerBoss,
     val allowSensitiveActions: Boolean = isOwnerBoss,
-    val lastSeenFormatted: String = enrolledAtFormatted
+    val lastSeenFormatted: String = enrolledAtFormatted,
+    // Speaker-adaptive microphone acoustic baseline (prevents phone-mic AGC / soft-vowel false spoof blocks)
+    val micBaselineSubBassRatio: Float = 0.20f,
+    val micBaselineMidBoxRatio: Float = 0.56f,
+    val micBaselineAirRatio: Float = 0.045f,
+    val micBaselineCrestFactor: Float = 3.0f
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -189,6 +222,10 @@ data class EnrolledVoiceProfile(
         put("allowAppControl", allowAppControl)
         put("allowSensitiveActions", allowSensitiveActions)
         put("lastSeenFormatted", lastSeenFormatted)
+        put("micBaselineSubBassRatio", micBaselineSubBassRatio.toDouble())
+        put("micBaselineMidBoxRatio", micBaselineMidBoxRatio.toDouble())
+        put("micBaselineAirRatio", micBaselineAirRatio.toDouble())
+        put("micBaselineCrestFactor", micBaselineCrestFactor.toDouble())
     }
 
     companion object {
@@ -264,7 +301,11 @@ data class EnrolledVoiceProfile(
                 allowGeneralChat = obj.optBoolean("allowGeneralChat", parsedRole.defaultGeneralChat),
                 allowAppControl = obj.optBoolean("allowAppControl", parsedRole.defaultAppControl),
                 allowSensitiveActions = obj.optBoolean("allowSensitiveActions", parsedRole.defaultSensitiveActions),
-                lastSeenFormatted = obj.optString("lastSeenFormatted", enrolledAt)
+                lastSeenFormatted = obj.optString("lastSeenFormatted", enrolledAt),
+                micBaselineSubBassRatio = obj.optDouble("micBaselineSubBassRatio", 0.20).toFloat().coerceIn(0.05f, 0.70f),
+                micBaselineMidBoxRatio = obj.optDouble("micBaselineMidBoxRatio", 0.56).toFloat().coerceIn(0.20f, 0.85f),
+                micBaselineAirRatio = obj.optDouble("micBaselineAirRatio", 0.045).toFloat().coerceIn(0.005f, 0.45f),
+                micBaselineCrestFactor = obj.optDouble("micBaselineCrestFactor", 3.0).toFloat().coerceIn(1.7f, 7.0f)
             )
         }
     }
@@ -315,7 +356,8 @@ data class VoiceBiometricsState(
     val isNoiseCalibrating: Boolean = false,
     val antiSpoofLivenessScore: Int = 96,
     val isSuspectedSpoof: Boolean = false,
-    val antiSpoofStrictMode: Boolean = true,
+    val antiSpoofMode: AntiSpoofMode = AntiSpoofMode.SMART_BALANCED,
+    val antiSpoofStrictMode: Boolean = false,
     val spoofReasonBn: String = "",
     val isAutoLearningEnabled: Boolean = true,
     val bossAutoLearnCount: Int = 0,
@@ -335,15 +377,20 @@ private data class GenderClassificationResult(
 
 private data class LivenessAnalysisResult(
     val score: Int,
-    val primaryReasonBn: String
+    val primaryReasonBn: String,
+    val activeCueCount: Int = 0,
+    val subRatio: Float = 0.20f,
+    val midRatio: Float = 0.56f,
+    val airRatio: Float = 0.045f,
+    val crestFactor: Float = 3.0f
 )
 
 /**
- * Archer Deep Acoustic Voice Biometrics Engine v2.0:
+ * Archer Deep Acoustic Voice Biometrics Engine v2.1:
  * 1. 32-Dimensional Deep Acoustic Voiceprint (16 Mel Filterbanks + 10 DCT Cepstral MFCCs + F0/F1/F2/F3 + Spectral Tilt + Crest).
- * 2. 5-Step Deep Boss Voice Calibration with Multi-Centroid Sub-Embeddings + Continuous Auto-Learning.
+ * 2. 5-Step Deep Boss Voice Calibration with Multi-Centroid Sub-Embeddings + Mic Acoustic Baseline + Continuous Auto-Learning.
  * 3. Deep Multi-Factor Male / Female / Child Acoustic Classifier (Pitch F0 + Vocal Tract Formants F1/F2/F3 + Spectral Tilt).
- * 4. Multi-Factor Recorded & Phone-Speaker Anti-Spoofing Liveness Shield (Sub-bass rolloff, boxy 1-2kHz resonance, HF cutoff, micro-jitter, dynamic compression).
+ * 4. Smart Balanced Speaker-Adaptive Multi-Cue Anti-Spoofing Shield (utterance-window loudspeaker detection without real-voice false positives).
  * 5. Real-Time Per-Utterance Acoustic Change Detection & Instant Live Speaker Switching with Polite Addressing Rules.
  */
 object VoiceBiometricsEngine {
@@ -351,6 +398,7 @@ object VoiceBiometricsEngine {
     private const val KEY_PROFILES_JSON = "enrolled_voice_profiles_json"
     private const val KEY_SECURITY_LOCK_ENABLED = "voice_security_lock_enabled"
     private const val KEY_ANTI_SPOOF_STRICT = "voice_anti_spoof_strict_mode"
+    private const val KEY_ANTI_SPOOF_MODE = "voice_anti_spoof_mode_v2"
     private const val KEY_AUTO_LEARNING_ENABLED = "voice_auto_learning_enabled"
     private const val KEY_NOISE_FLOOR_RMS = "voice_adaptive_noise_floor_rms"
     private const val KEY_SECURITY_LOGS_JSON = "voice_security_logs_json"
@@ -447,6 +495,10 @@ object VoiceBiometricsEngine {
     private val enrollmentF2s = mutableListOf<Float>()
     private val enrollmentEmbeddings = mutableListOf<FloatArray>()
     private val enrollmentStepBuckets = Array(5) { mutableListOf<FloatArray>() }
+    private val enrollmentSubBassRatios = mutableListOf<Float>()
+    private val enrollmentMidBoxRatios = mutableListOf<Float>()
+    private val enrollmentAirRatios = mutableListOf<Float>()
+    private val enrollmentCrestFactors = mutableListOf<Float>()
     private val noiseCalibrationSamples = mutableListOf<Float>()
     private var standaloneEnrollmentJob: Job? = null
     private var noiseCalibrationJob: Job? = null
@@ -483,7 +535,13 @@ object VoiceBiometricsEngine {
         isInitialized = true
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val lockEnabled = prefs.getBoolean(KEY_SECURITY_LOCK_ENABLED, true)
-        val strictAntiSpoof = prefs.getBoolean(KEY_ANTI_SPOOF_STRICT, true)
+        val savedModeStr = prefs.getString(KEY_ANTI_SPOOF_MODE, null)
+        val resolvedMode = if (savedModeStr != null) {
+            AntiSpoofMode.fromId(savedModeStr)
+        } else {
+            // Upgrade everyone cleanly to Smart Balanced by default so Boss's real voice is never falsely flagged!
+            AntiSpoofMode.SMART_BALANCED
+        }
         val autoLearnEnabled = prefs.getBoolean(KEY_AUTO_LEARNING_ENABLED, true)
         val savedNoiseFloor = prefs.getFloat(KEY_NOISE_FLOOR_RMS, 90f).coerceIn(45f, 450f)
         val rawJson = prefs.getString(KEY_PROFILES_JSON, "[]").orEmpty()
@@ -496,7 +554,8 @@ object VoiceBiometricsEngine {
             enrolledProfiles = loaded,
             hasOwnerBossProfile = hasBoss,
             isVoiceSecurityLockEnabled = lockEnabled,
-            antiSpoofStrictMode = strictAntiSpoof,
+            antiSpoofMode = resolvedMode,
+            antiSpoofStrictMode = resolvedMode == AntiSpoofMode.HIGH_SECURITY,
             isAutoLearningEnabled = autoLearnEnabled,
             bossAutoLearnCount = bossProf?.autoLearnUpdates ?: 0,
             noiseFloorRms = savedNoiseFloor,
@@ -567,23 +626,61 @@ object VoiceBiometricsEngine {
         return msg
     }
 
-    fun setAntiSpoofStrictMode(context: Context, strict: Boolean): String {
+    fun setAntiSpoofMode(context: Context, mode: AntiSpoofMode): String {
         init(context)
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putBoolean(KEY_ANTI_SPOOF_STRICT, strict)
+            .putString(KEY_ANTI_SPOOF_MODE, mode.id)
+            .putBoolean(KEY_ANTI_SPOOF_STRICT, mode == AntiSpoofMode.HIGH_SECURITY)
             .apply()
-        val msg = if (strict) {
-            "🛡️ অ্যান্টি-স্পুফিং শিল্ড 'Strict' মোডে চালু—রেকর্ডেড বা ফোনের স্পিকার থেকে চালানো ভয়েস সাথে সাথে ব্লক হবে।"
-        } else {
-            "🛡️ অ্যান্টি-স্পুফিং শিল্ড 'Standard' মোডে রাখা হয়েছে।"
+        spoofConsecutiveFrames = 0
+        synchronized(rollingFrameLock) {
+            rollingAntiSpoofScores.clear()
+        }
+        val msg = when (mode) {
+            AntiSpoofMode.SMART_BALANCED -> "🛡️ অ্যান্টি-স্পুফিং 'স্মার্ট ব্যালান্সড' মোডে চালু—আপনার আসল ভয়েস নিরাপদ থাকবে, স্পিকার/রেকর্ডিং প্লেব্যাক ব্লক হবে।"
+            AntiSpoofMode.WARN_ONLY -> "⚠️ অ্যান্টি-স্পুফিং 'শুধু সতর্কতা' মোডে রাখা হয়েছে—সন্দেহ হলে জানাবে, কিন্তু আপনার কোনো আদেশ ব্লক করবেনা।"
+            AntiSpoofMode.HIGH_SECURITY -> "🛡️ অ্যান্টি-স্পুফিং 'কঠোর শিল্ড' মোডে চালু—স্পিকার প্লেব্যাক সন্দেহ হলেই দ্রুত ব্লক হবে।"
         }
         _state.value = _state.value.copy(
-            antiSpoofStrictMode = strict,
+            antiSpoofMode = mode,
+            antiSpoofStrictMode = mode == AntiSpoofMode.HIGH_SECURITY,
+            isSuspectedSpoof = false,
+            spoofReasonBn = "",
+            antiSpoofLivenessScore = 96,
             lastSecurityGateEventBn = msg
         )
         appendSecurityLog(context, "SHIELD_MODE", _state.value.activeSpeakerName, msg, isWarning = false)
+        return msg
+    }
+
+    fun setAntiSpoofStrictMode(context: Context, strict: Boolean): String {
+        return setAntiSpoofMode(
+            context,
+            if (strict) AntiSpoofMode.HIGH_SECURITY else AntiSpoofMode.SMART_BALANCED
+        )
+    }
+
+    /**
+     * 1-Tap Mic Liveness Reset: Clears any stale spoof state and resets rolling acoustic windows so
+     * Boss's real phone microphone adapts cleanly without false speaker-replay alerts.
+     */
+    fun recalibrateMicLivenessBaseline(context: Context): String {
+        init(context)
+        spoofConsecutiveFrames = 0
+        synchronized(rollingFrameLock) {
+            rollingAntiSpoofScores.clear()
+            rollingRmsHistory.clear()
+        }
+        val msg = "🎙️ মাইক লাইভনেস বেসলাইন রিসেট হয়েছে—আপনি স্বাভাবিকভাবে কথা বললেই আপনার আসল কণ্ঠ অটো-ক্যালিব্রেট হয়ে যাবে।"
+        _state.value = _state.value.copy(
+            isSuspectedSpoof = false,
+            spoofReasonBn = "",
+            antiSpoofLivenessScore = 97,
+            lastSecurityGateEventBn = msg
+        )
+        appendSecurityLog(context, "MIC_CALIBRATED", _state.value.activeSpeakerName, msg, isWarning = false)
         return msg
     }
 
@@ -821,8 +918,9 @@ object VoiceBiometricsEngine {
             val silenceGapMs = now - lastAnalyzedFrameAtMs
             val stillSpeaking = silenceGapMs <= 1150L && _state.value.isCurrentlySpeaking
 
-            // Clear stale acoustic history after a natural pause (~1.6s) so the NEXT utterance starts fresh for instant speaker detection
-            if (silenceGapMs in 1600L..1950L && !_state.value.isEnrolling) {
+            // Clear stale acoustic history after a natural pause (~1.3s) so the NEXT utterance starts fresh
+            if (silenceGapMs in 1250L..1950L && !_state.value.isEnrolling) {
+                spoofConsecutiveFrames = 0
                 synchronized(rollingFrameLock) {
                     if (rollingPitchHistory.size > 2) {
                         rollingPitchHistory.clear()
@@ -831,6 +929,7 @@ object VoiceBiometricsEngine {
                         rollingF2History.clear()
                         rollingEmbeddings.clear()
                         rollingGenderVotes.clear()
+                        rollingAntiSpoofScores.clear()
                     }
                 }
             }
@@ -839,6 +938,8 @@ object VoiceBiometricsEngine {
                 noiseFloorRms = updatedFloor,
                 snrDb = if (stillSpeaking) _state.value.snrDb else 0,
                 isCurrentlySpeaking = stillSpeaking,
+                isSuspectedSpoof = if (stillSpeaking) _state.value.isSuspectedSpoof else false,
+                spoofReasonBn = if (stillSpeaking) _state.value.spoofReasonBn else "",
                 liveVoiceRmsLevel = if (stillSpeaking) normRms else 0f,
                 waveformBars = decayedBars
             )
@@ -946,23 +1047,52 @@ object VoiceBiometricsEngine {
                 enrollmentF1s.add(formants.first)
                 enrollmentF2s.add(formants.second)
                 enrollmentEmbeddings.add(embedding)
+                enrollmentSubBassRatios.add(livenessResult.subRatio)
+                enrollmentMidBoxRatios.add(livenessResult.midRatio)
+                enrollmentAirRatios.add(livenessResult.airRatio)
+                enrollmentCrestFactors.add(livenessResult.crestFactor)
                 val stepIdx = _state.value.enrollmentStepIndex.coerceIn(0, 4)
                 enrollmentStepBuckets[stepIdx].add(embedding)
                 collectedEnrollmentFrames = enrollmentEmbeddings.size
             }
         }
 
-        // Strict Recorded / Phone-Speaker Spoof Threshold
-        val spoofLimit = if (_state.value.antiSpoofStrictMode) 60 else 46
-        if (avgLiveness < spoofLimit) spoofConsecutiveFrames++ else spoofConsecutiveFrames = max(0, spoofConsecutiveFrames - 1)
-        val suspectedSpoof = spoofConsecutiveFrames >= 3
+        // Smart Balanced Speaker-Adaptive Multi-Cue Anti-Spoofing Decision (utterance-window hysteresis)
+        val activeMode = _state.value.antiSpoofMode
+        val spoofLimit = when (activeMode) {
+            AntiSpoofMode.HIGH_SECURITY -> 56
+            AntiSpoofMode.SMART_BALANCED -> 46
+            AntiSpoofMode.WARN_ONLY -> 44
+        }
+        val requiredConsecutiveFrames = when (activeMode) {
+            AntiSpoofMode.HIGH_SECURITY -> 6
+            AntiSpoofMode.SMART_BALANCED -> 10
+            AntiSpoofMode.WARN_ONLY -> 10
+        }
+        val isStrongMultiCueFrame = livenessResult.activeCueCount >= 2 || livenessResult.score < 42
+        if (avgLiveness < spoofLimit && isStrongMultiCueFrame) {
+            spoofConsecutiveFrames = (spoofConsecutiveFrames + 1).coerceAtMost(24)
+        } else if (livenessResult.score >= 70 || livenessResult.activeCueCount == 0) {
+            // Fast recovery on real live human speech frames
+            spoofConsecutiveFrames = max(0, spoofConsecutiveFrames - 2)
+        } else {
+            spoofConsecutiveFrames = max(0, spoofConsecutiveFrames - 1)
+        }
+
+        // Never falsely trigger spoof during Boss's own guided Voice Match enrollment
+        val suspectedSpoof = !_state.value.isEnrolling && spoofConsecutiveFrames >= requiredConsecutiveFrames
         val spoofReason = if (suspectedSpoof) {
-            "রেকর্ডেড বা ফোনের স্পিকারের অডিও ব্লকড (${livenessResult.primaryReasonBn} • Liveness $avgLiveness%)"
+            if (activeMode == AntiSpoofMode.WARN_ONLY) {
+                "সতর্কতা: স্পিকার/রেকর্ডেড অডিওর মতো শোনাচ্ছে (${livenessResult.primaryReasonBn} • Liveness $avgLiveness%)"
+            } else {
+                "রেকর্ডেড বা ফোনের স্পিকারের অডিও ব্লকড (${livenessResult.primaryReasonBn} • Liveness $avgLiveness%)"
+            }
         } else ""
 
-        if (suspectedSpoof && now - lastSecurityLogAtMs > 4500L) {
+        if (suspectedSpoof && now - lastSecurityLogAtMs > 5500L) {
             lastSecurityLogAtMs = now
-            appendSecurityLog(context, "SPOOF_BLOCKED", _state.value.activeSpeakerName, spoofReason, isWarning = true)
+            val logTag = if (activeMode == AntiSpoofMode.WARN_ONLY) "SPOOF_WARN" else "SPOOF_BLOCKED"
+            appendSecurityLog(context, logTag, _state.value.activeSpeakerName, spoofReason, isWarning = true)
         }
 
         // Active Gemini-Style Word-by-Word Voice Match Progress (only advances on real voice — never on silence!)
@@ -1080,6 +1210,7 @@ object VoiceBiometricsEngine {
             waveformBars = waveformBars,
             snrDb = snrDb,
             livenessScore = avgLiveness,
+            livenessMetrics = livenessResult,
             suspectedSpoof = suspectedSpoof,
             spoofReason = spoofReason,
             mood = moodEstimate
@@ -1214,10 +1345,11 @@ object VoiceBiometricsEngine {
         f1Hz: Float,
         f2Hz: Float,
         similarityPct: Int,
-        livenessScore: Int
+        livenessScore: Int,
+        livenessMetrics: LivenessAnalysisResult
     ) {
         if (!_state.value.isAutoLearningEnabled) return
-        if (similarityPct < 83 || livenessScore < 74) return
+        if (similarityPct < 83 || livenessScore < 72) return
         val now = System.currentTimeMillis()
         if (now - lastAutoLearnAtMs < 6500L) return
         lastAutoLearnAtMs = now
@@ -1264,6 +1396,12 @@ object VoiceBiometricsEngine {
         val newMeanPitch = existing.meanPitchHz * 0.94f + pitchHz * 0.06f
         val newF1 = existing.formantF1Hz * 0.94f + f1Hz * 0.06f
         val newF2 = existing.formantF2Hz * 0.94f + f2Hz * 0.06f
+        // Gently adapt Boss's phone microphone baseline so real live speech stays calibrated!
+        val newMicSub = (existing.micBaselineSubBassRatio * 0.92f + livenessMetrics.subRatio * 0.08f).coerceIn(0.06f, 0.65f)
+        val newMicMid = (existing.micBaselineMidBoxRatio * 0.92f + livenessMetrics.midRatio * 0.08f).coerceIn(0.25f, 0.78f)
+        val newMicAir = (existing.micBaselineAirRatio * 0.92f + livenessMetrics.airRatio * 0.08f).coerceIn(0.006f, 0.40f)
+        val newMicCrest = (existing.micBaselineCrestFactor * 0.92f + livenessMetrics.crestFactor * 0.08f).coerceIn(1.9f, 6.5f)
+
         val newLearnCount = existing.autoLearnUpdates + 1
         val nowStr = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
 
@@ -1277,7 +1415,11 @@ object VoiceBiometricsEngine {
             stepEmbeddings = updatedSteps,
             autoLearnUpdates = newLearnCount,
             sampleCount = existing.sampleCount + 1,
-            lastSeenFormatted = nowStr
+            lastSeenFormatted = nowStr,
+            micBaselineSubBassRatio = newMicSub,
+            micBaselineMidBoxRatio = newMicMid,
+            micBaselineAirRatio = newMicAir,
+            micBaselineCrestFactor = newMicCrest
         )
 
         val mutable = currentList.toMutableList()
@@ -1602,7 +1744,11 @@ object VoiceBiometricsEngine {
 
     /**
      * 6-Factor Recorded / Phone Speaker Anti-Spoofing Liveness Analyzer:
-     * Detects phone/laptop loudspeaker playback and recorded audio loops.
+     * Smart Balanced Speaker-Adaptive Multi-Cue Acoustic Liveness Analyzer.
+     * Calibrates against the Boss's enrolled phone microphone curve so normal Android AGC,
+     * soft Bangla vowels, and room acoustics NEVER false-trigger as recorded voice,
+     * while sustained loudspeaker/recorded playback (sub-bass brickwall drop + boxy speaker
+     * resonance + flat compressed loudness envelope + codec HF cutoff) is reliably caught.
      */
     private fun estimateDeepAcousticLiveness(
         rawSamples: FloatArray,
@@ -1612,73 +1758,124 @@ object VoiceBiometricsEngine {
         crestFactor: Float
     ): LivenessAnalysisResult {
         val n = min(rawSamples.size, 512)
-        if (n < 128) return LivenessAnalysisResult(92, "")
+        if (n < 128) return LivenessAnalysisResult(score = 95, primaryReasonBn = "", activeCueCount = 0)
 
-        val subBass = goertzelBandEnergy(rawSamples, n, 110f, sampleRate) +
-            goertzelBandEnergy(rawSamples, n, 155f, sampleRate) +
-            goertzelBandEnergy(rawSamples, n, 200f, sampleRate)
+        // 4-band sub-bass (85-225Hz): real human voice has strong chest fundamental; tiny phone speakers roll off sharply <250Hz
+        val subBass = goertzelBandEnergy(rawSamples, n, 85f, sampleRate) +
+            goertzelBandEnergy(rawSamples, n, 125f, sampleRate) +
+            goertzelBandEnergy(rawSamples, n, 175f, sampleRate) +
+            goertzelBandEnergy(rawSamples, n, 225f, sampleRate)
+
+        // Plastic loudspeaker enclosure boxy resonance band (900-2200Hz)
         val midBox = goertzelBandEnergy(rawSamples, n, 920f, sampleRate) +
-            goertzelBandEnergy(rawSamples, n, 1380f, sampleRate) +
-            goertzelBandEnergy(rawSamples, n, 1880f, sampleRate)
-        val hiAir = goertzelBandEnergy(cleanSamples, n, 3900f, sampleRate) +
-            goertzelBandEnergy(cleanSamples, n, 4950f, sampleRate) +
-            goertzelBandEnergy(cleanSamples, n, 5900f, sampleRate)
-        val total = (subBass + midBox + hiAir).coerceAtLeast(1e-3f)
+            goertzelBandEnergy(rawSamples, n, 1340f, sampleRate) +
+            goertzelBandEnergy(rawSamples, n, 1760f, sampleRate) +
+            goertzelBandEnergy(rawSamples, n, 2180f, sampleRate)
 
+        // Natural breath/fricative air band (3.6k-5.6kHz)
+        val hiAir = goertzelBandEnergy(cleanSamples, n, 3600f, sampleRate) +
+            goertzelBandEnergy(cleanSamples, n, 4550f, sampleRate) +
+            goertzelBandEnergy(cleanSamples, n, 5550f, sampleRate)
+
+        val total = (subBass + midBox + hiAir).coerceAtLeast(1e-3f)
         val subRatio = subBass / total
         val midRatio = midBox / total
         val airRatio = hiAir / total
 
+        // Look up Boss's enrolled microphone baseline (prevents phone-specific mic curve false alarms)
+        val bossBaseline = _state.value.enrolledProfiles.firstOrNull { it.isOwnerBoss }
+        val baseSub = bossBaseline?.micBaselineSubBassRatio ?: 0.20f
+        val baseMid = bossBaseline?.micBaselineMidBoxRatio ?: 0.56f
+        val baseAir = bossBaseline?.micBaselineAirRatio ?: 0.045f
+        val baseCrest = bossBaseline?.micBaselineCrestFactor ?: 3.0f
+
+        // Compute recent RMS envelope variability (loudspeaker playback through AGC is unnaturally flat!)
+        val rmsCoeffOfVariation = synchronized(rollingFrameLock) {
+            val recentRms = rollingRmsHistory.takeLast(10)
+            if (recentRms.size >= 6) {
+                val meanRms = recentRms.average().toFloat().coerceAtLeast(1f)
+                val stdRms = sqrt(recentRms.map { (it - meanRms) * (it - meanRms) }.average()).toFloat()
+                stdRms / meanRms
+            } else 0.35f
+        }
+
         var score = 96
+        var activeCues = 0
         var reason = ""
 
-        // 1. Phone speaker boxy midrange spike + missing chest sub-bass
-        if (midRatio > 0.74f && subRatio < 0.06f) {
-            score -= 32
+        // Cue 1: Severe Phone-Speaker Boxy Midrange Peak + Sub-Bass Brickwall Cutoff (relative to Boss mic baseline)
+        val severeMidThreshold = max(0.79f, (baseMid + 0.17f).coerceAtMost(0.88f))
+        val severeSubFloor = min(0.052f, (baseSub * 0.36f).coerceAtLeast(0.025f))
+        if (midRatio > severeMidThreshold && subRatio < severeSubFloor) {
+            score -= 28
+            activeCues++
             reason = "স্পিকার বক্স রেজোন্যান্স ও লো-বেস কাটঅফ"
-        } else if (midRatio > 0.68f && subRatio < 0.09f) {
-            score -= 18
+        } else if (midRatio > max(0.75f, baseMid + 0.14f) && subRatio < min(0.075f, baseSub * 0.45f)) {
+            score -= 14
+            activeCues++
             if (reason.isBlank()) reason = "স্পিকার প্লেব্যাক টোন"
         }
 
-        // 2. High-frequency codec / phone speaker roll-off (>4kHz missing)
-        if (airRatio < 0.009f) {
-            score -= 18
+        // Cue 2: High-Frequency Codec/Speaker Roll-off (only counts if midrange is also speaker-dominant, NOT on soft human vowels!)
+        val severeAirFloor = min(0.0045f, (baseAir * 0.24f).coerceAtLeast(0.0018f))
+        if (airRatio < severeAirFloor && midRatio > 0.70f) {
+            score -= 14
+            activeCues++
             if (reason.isBlank()) reason = "কম্প্রেসড রেকর্ডিং ফ্রিকোয়েন্সি কাট"
         }
 
-        // 3. Speaker clipping / hard distortion
-        if (clipFraction > 0.012f) {
-            score -= ((clipFraction * 720f).toInt().coerceAtMost(38))
+        // Cue 3: Hard Loudspeaker Clipping / Distortion (raised threshold so close-mic Boss speech never triggers!)
+        if (clipFraction > 0.028f) {
+            score -= ((clipFraction * 620f).toInt().coerceAtMost(32))
+            activeCues++
             if (reason.isBlank()) reason = "লাউডস্পিকার ডিস্টরশন/ক্লিপিং"
         }
 
-        // 4. Over-compressed dynamic range (typical of phone speakers / AGC recordings)
-        if (crestFactor < 2.05f) {
-            score -= 16
-            if (reason.isBlank()) reason = "রেকর্ডেড অডিও কম্প্রেশন"
+        // Cue 4: Over-Compressed Dynamic Range + Flat Playback Envelope (requires BOTH low crest AND flat RMS variance)
+        val crestLimit = min(1.82f, (baseCrest * 0.62f).coerceAtLeast(1.55f))
+        if (crestFactor < crestLimit && rmsCoeffOfVariation < 0.14f) {
+            score -= 18
+            activeCues++
+            if (reason.isBlank()) reason = "রেকর্ডেড ফ্ল্যাট অডিও কম্প্রেশন"
         }
 
-        // 5. Micro-pitch jitter naturalness across recent voiced frames
+        // Cue 5: Unnatural Robotic / Looped Pitch Monotony over 8+ consecutive frames
         val jitterAdjust = synchronized(rollingFrameLock) {
-            val recent = rollingPitchHistory.takeLast(8)
-            if (recent.size >= 5) {
+            val recent = rollingPitchHistory.takeLast(10)
+            if (recent.size >= 8) {
                 val mean = recent.average().toFloat().coerceAtLeast(70f)
                 val diffs = (1 until recent.size).map { abs(recent[it] - recent[it - 1]) / mean }.average().toFloat()
                 when {
-                    diffs < 0.0028f -> {
+                    diffs < 0.0018f -> {
+                        activeCues++
                         if (reason.isBlank()) reason = "যান্ত্রিক/লুপড ভয়েস সিগন্যাল"
-                        -24
+                        -20
                     }
-                    diffs in 0.006f..0.15f -> 4
+                    diffs in 0.005f..0.18f -> 4
                     else -> 0
                 }
             } else 0
         }
 
+        // Natural human sub-bass bonus: real chest fundamental + healthy envelope dynamics strongly confirms live human!
+        val liveHumanBonus = if (subRatio >= max(0.11f, baseSub * 0.62f) && rmsCoeffOfVariation >= 0.16f) 6 else 0
+
+        var finalScore = (score + jitterAdjust + liveHumanBonus).coerceIn(10, 99)
+
+        // Smart Balanced Single-Cue Guard: A single isolated cue (e.g. a soft vowel or momentary phone AGC dip)
+        // must NEVER drag a real human voice into the spoof zone!
+        if (_state.value.antiSpoofMode != AntiSpoofMode.HIGH_SECURITY && activeCues <= 1) {
+            finalScore = max(finalScore, 74)
+        }
+
         return LivenessAnalysisResult(
-            score = (score + jitterAdjust).coerceIn(8, 99),
-            primaryReasonBn = reason.ifBlank { "সম্ভাব্য রেকর্ডেড অডিও" }
+            score = finalScore,
+            primaryReasonBn = reason.ifBlank { "সম্ভাব্য স্পিকার/রেকর্ডেড অডিও" },
+            activeCueCount = activeCues,
+            subRatio = subRatio,
+            midRatio = midRatio,
+            airRatio = airRatio,
+            crestFactor = crestFactor
         )
     }
 
@@ -1747,6 +1944,7 @@ object VoiceBiometricsEngine {
         waveformBars: List<Float>,
         snrDb: Int,
         livenessScore: Int,
+        livenessMetrics: LivenessAnalysisResult,
         suspectedSpoof: Boolean,
         spoofReason: String,
         mood: DetectedSpeakerMood
@@ -1755,9 +1953,58 @@ object VoiceBiometricsEngine {
         val profiles = current.enrolledProfiles
         val hasBoss = profiles.any { it.isOwnerBoss }
         val acousticGender = genderResult.gender
+        val activeMode = current.antiSpoofMode
 
-        // If Spoof/Recorded phone speaker is detected -> IMMEDIATELY alert & block Owner verification!
-        if (suspectedSpoof) {
+        // Pre-compute best profile match first so Smart Balanced mode can protect verified Boss from borderline false alarms!
+        var bestProfile: EnrolledVoiceProfile? = null
+        var bestScore = -1f
+        for (profile in profiles) {
+            val masterSim = cosineSimilarityFlexible(liveEmbedding, profile.embedding.toFloatArray())
+            val bestStepSim = if (profile.stepEmbeddings.isNotEmpty()) {
+                profile.stepEmbeddings.maxOf { stepVec ->
+                    cosineSimilarityFlexible(liveEmbedding, stepVec.toFloatArray())
+                }
+            } else masterSim
+
+            val embeddingSim = max(masterSim, bestStepSim * 0.65f + masterSim * 0.35f)
+            val pitchDiff = abs(pitchHz - profile.meanPitchHz)
+            val withinPitchEnvelope = pitchHz in (profile.minPitchHz - 16f)..(profile.maxPitchHz + 16f)
+            val pitchBonus = if (withinPitchEnvelope) 0.05f else 0f
+            val pitchPenalty = (pitchDiff / 105f).coerceIn(0f, 0.34f)
+
+            val formantDiff = (abs(f1Hz - profile.formantF1Hz) / 380f) + (abs(f2Hz - profile.formantF2Hz) / 850f)
+            val formantPenalty = (formantDiff * 0.08f).coerceIn(0f, 0.16f)
+
+            val crossGenderPenalty = if (
+                profile.gender != DetectedSpeakerGender.UNKNOWN &&
+                acousticGender != DetectedSpeakerGender.UNKNOWN &&
+                profile.gender != acousticGender &&
+                genderResult.confidencePercent >= 68
+            ) 0.24f else 0f
+
+            val combinedScore = (embeddingSim * 0.78f + (1f - pitchPenalty) * 0.22f + pitchBonus - formantPenalty - crossGenderPenalty)
+                .coerceIn(0f, 1f)
+
+            if (combinedScore > bestScore) {
+                bestScore = combinedScore
+                bestProfile = profile
+            }
+        }
+        val simPct = (bestScore * 100f).toInt().coerceIn(0, 99)
+
+        // Smart Balanced Boss Real-Voice Guard:
+        // If Boss matches strongly (>=86%) and liveness isn't a severe speaker playback (<36), do NOT falsely block Boss!
+        val effectiveSpoof = when {
+            !suspectedSpoof -> false
+            activeMode == AntiSpoofMode.SMART_BALANCED &&
+                bestProfile?.isOwnerBoss == true &&
+                simPct >= 86 &&
+                livenessScore >= 36 -> false
+            else -> true
+        }
+
+        // If confirmed Spoof/Recorded phone speaker is detected -> alert (and block unless WARN_ONLY mode)
+        if (effectiveSpoof && activeMode != AntiSpoofMode.WARN_ONLY) {
             val address = "সতর্কতা (ব্লকড)"
             val badge = "🚫 রেকর্ডেড / স্পিকার অডিও ব্লকড (Liveness $livenessScore%)"
             val nextState = current.copy(
@@ -1817,8 +2064,8 @@ object VoiceBiometricsEngine {
                 waveformBars = waveformBars,
                 snrDb = snrDb,
                 antiSpoofLivenessScore = livenessScore,
-                isSuspectedSpoof = false,
-                spoofReasonBn = "",
+                isSuspectedSpoof = effectiveSpoof && activeMode == AntiSpoofMode.WARN_ONLY,
+                spoofReasonBn = if (effectiveSpoof) spoofReason else "",
                 detectedMood = mood,
                 isCurrentlySpeaking = true,
                 liveHudBadgeText = badge
@@ -1828,46 +2075,6 @@ object VoiceBiometricsEngine {
             return
         }
 
-        var bestProfile: EnrolledVoiceProfile? = null
-        var bestScore = -1f
-
-        for (profile in profiles) {
-            val masterSim = cosineSimilarityFlexible(liveEmbedding, profile.embedding.toFloatArray())
-            // Multi-Centroid Matching across all 5 vocal-mode step sub-embeddings!
-            val bestStepSim = if (profile.stepEmbeddings.isNotEmpty()) {
-                profile.stepEmbeddings.maxOf { stepVec ->
-                    cosineSimilarityFlexible(liveEmbedding, stepVec.toFloatArray())
-                }
-            } else masterSim
-
-            val embeddingSim = max(masterSim, bestStepSim * 0.65f + masterSim * 0.35f)
-            val pitchDiff = abs(pitchHz - profile.meanPitchHz)
-            val withinPitchEnvelope = pitchHz in (profile.minPitchHz - 16f)..(profile.maxPitchHz + 16f)
-            val pitchBonus = if (withinPitchEnvelope) 0.05f else 0f
-            val pitchPenalty = (pitchDiff / 105f).coerceIn(0f, 0.34f)
-
-            // Vocal tract formant distance penalty (separates similar-pitch speakers)
-            val formantDiff = (abs(f1Hz - profile.formantF1Hz) / 380f) + (abs(f2Hz - profile.formantF2Hz) / 850f)
-            val formantPenalty = (formantDiff * 0.08f).coerceIn(0f, 0.16f)
-
-            // Cross-gender guard: a confident Female/Child voice must not falsely match a Male Boss (or vice versa)
-            val crossGenderPenalty = if (
-                profile.gender != DetectedSpeakerGender.UNKNOWN &&
-                acousticGender != DetectedSpeakerGender.UNKNOWN &&
-                profile.gender != acousticGender &&
-                genderResult.confidencePercent >= 68
-            ) 0.24f else 0f
-
-            val combinedScore = (embeddingSim * 0.78f + (1f - pitchPenalty) * 0.22f + pitchBonus - formantPenalty - crossGenderPenalty)
-                .coerceIn(0f, 1f)
-
-            if (combinedScore > bestScore) {
-                bestScore = combinedScore
-                bestProfile = profile
-            }
-        }
-
-        val simPct = (bestScore * 100f).toInt().coerceIn(0, 99)
         val matchedThreshold = if (bestProfile?.isOwnerBoss == true) 0.74f else 0.76f
 
         if (bestProfile != null && bestScore >= matchedThreshold) {
@@ -1875,7 +2082,7 @@ object VoiceBiometricsEngine {
             val isBoss = bestProfile.isOwnerBoss
             if (isBoss) {
                 lastVerifiedBossAtMs = System.currentTimeMillis()
-                // Continuous Auto-Learning refinement for Boss!
+                // Continuous Auto-Learning refinement for Boss + phone microphone baseline!
                 maybeAutoLearnBossProfile(
                     context = context,
                     bossProfile = bestProfile,
@@ -1884,7 +2091,8 @@ object VoiceBiometricsEngine {
                     f1Hz = f1Hz,
                     f2Hz = f2Hz,
                     similarityPct = simPct,
-                    livenessScore = livenessScore
+                    livenessScore = livenessScore,
+                    livenessMetrics = livenessMetrics
                 )
             }
             val effectiveGender = bestProfile.gender.takeIf { it != DetectedSpeakerGender.UNKNOWN } ?: acousticGender
@@ -2108,6 +2316,10 @@ object VoiceBiometricsEngine {
             enrollmentF1s.clear()
             enrollmentF2s.clear()
             enrollmentEmbeddings.clear()
+            enrollmentSubBassRatios.clear()
+            enrollmentMidBoxRatios.clear()
+            enrollmentAirRatios.clear()
+            enrollmentCrestFactors.clear()
             enrollmentStepBuckets.forEach { it.clear() }
         }
 
@@ -2656,6 +2868,10 @@ object VoiceBiometricsEngine {
         val embeddings: List<FloatArray>
         val perStepCentroids: List<List<Float>>
         val recentWords: List<String>
+        val subBassSamples: List<Float>
+        val midBoxSamples: List<Float>
+        val airSamples: List<Float>
+        val crestSamples: List<Float>
 
         synchronized(rollingFrameLock) {
             val srcPitches = if (enrollmentPitches.size >= 3) enrollmentPitches else rollingPitchHistory.toList()
@@ -2669,6 +2885,10 @@ object VoiceBiometricsEngine {
             f1s = srcF1s.toList()
             f2s = srcF2s.toList()
             embeddings = srcEmbs.toList()
+            subBassSamples = enrollmentSubBassRatios.toList()
+            midBoxSamples = enrollmentMidBoxRatios.toList()
+            airSamples = enrollmentAirRatios.toList()
+            crestSamples = enrollmentCrestFactors.toList()
             perStepCentroids = enrollmentStepBuckets
                 .filter { it.isNotEmpty() }
                 .map { bucket -> averageAndNormalizeEmbeddings(bucket).toList() }
@@ -2679,6 +2899,10 @@ object VoiceBiometricsEngine {
             enrollmentF1s.clear()
             enrollmentF2s.clear()
             enrollmentEmbeddings.clear()
+            enrollmentSubBassRatios.clear()
+            enrollmentMidBoxRatios.clear()
+            enrollmentAirRatios.clear()
+            enrollmentCrestFactors.clear()
             enrollmentStepBuckets.forEach { it.clear() }
         }
 
@@ -2753,6 +2977,11 @@ object VoiceBiometricsEngine {
             detectedGender == DetectedSpeakerGender.CHILD -> SpeakerRole.RESTRICTED_CHILD
             else -> SpeakerRole.GUEST_FRIEND
         }
+        val calibratedMicSub = if (subBassSamples.size >= 3) medianFloat(subBassSamples).coerceIn(0.06f, 0.65f) else (existingProfile?.micBaselineSubBassRatio ?: 0.20f)
+        val calibratedMicMid = if (midBoxSamples.size >= 3) medianFloat(midBoxSamples).coerceIn(0.25f, 0.78f) else (existingProfile?.micBaselineMidBoxRatio ?: 0.56f)
+        val calibratedMicAir = if (airSamples.size >= 3) medianFloat(airSamples).coerceIn(0.006f, 0.40f) else (existingProfile?.micBaselineAirRatio ?: 0.045f)
+        val calibratedMicCrest = if (crestSamples.size >= 3) medianFloat(crestSamples).coerceIn(1.9f, 6.5f) else (existingProfile?.micBaselineCrestFactor ?: 3.0f)
+
         val newProfile = EnrolledVoiceProfile(
             id = if (isOwnerBoss) "owner_boss_voice_lock" else "speaker_${speakerName.lowercase().replace(Regex("[^a-z0-9\\u0980-\\u09FF]"), "_")}",
             speakerName = speakerName,
@@ -2777,7 +3006,11 @@ object VoiceBiometricsEngine {
             allowGeneralChat = existingProfile?.allowGeneralChat ?: assignedRole.defaultGeneralChat,
             allowAppControl = existingProfile?.allowAppControl ?: assignedRole.defaultAppControl,
             allowSensitiveActions = existingProfile?.allowSensitiveActions ?: assignedRole.defaultSensitiveActions,
-            lastSeenFormatted = nowStr
+            lastSeenFormatted = nowStr,
+            micBaselineSubBassRatio = calibratedMicSub,
+            micBaselineMidBoxRatio = calibratedMicMid,
+            micBaselineAirRatio = calibratedMicAir,
+            micBaselineCrestFactor = calibratedMicCrest
         )
 
         val updatedList = _state.value.enrolledProfiles
@@ -2971,8 +3204,12 @@ object VoiceBiometricsEngine {
 
         val isGeneralAppAction = upperAction in setOf("OPEN_APP", "CHROME_WEB_ACTION", "PLAY_MUSIC", "SET_ALARM", "SET_TIMER") && !isPrivateAppOpen
 
-        // 1. Strict Recorded / Phone-Speaker Anti-Spoof Block (blocks BOTH sensitive & app control on replay!)
-        if (st.isVoiceSecurityLockEnabled && (isSensitiveCommand || isGeneralAppAction) && st.isSuspectedSpoof) {
+        // 1. Smart Balanced Recorded / Phone-Speaker Anti-Spoof Block (never blocks in WARN_ONLY mode)
+        if (st.isVoiceSecurityLockEnabled &&
+            st.antiSpoofMode != AntiSpoofMode.WARN_ONLY &&
+            (isSensitiveCommand || isGeneralAppAction) &&
+            st.isSuspectedSpoof
+        ) {
             val spoofMsg = "🛡️ অ্যান্টি-স্পুফ ব্লক: এটি সরাসরি মানুষের কণ্ঠ নয়—রেকর্ডেড বা ফোনের স্পিকার থেকে চালানো ভয়েস শনাক্ত হয়েছে (Liveness ${st.antiSpoofLivenessScore}%)। নিরাপত্তার কারণে আদেশটি ব্লক করা হলো।"
             _state.value = st.copy(lastSecurityGateEventBn = spoofMsg)
             return spoofMsg

@@ -408,7 +408,7 @@ fun AgentCommandScreen(
                     onOpenSettingsModal = { onOpenModal(JarvisNodeModal.SETTINGS_AND_PERMS) }
                 )
 
-                // 2. Clean 2-Button Top Action Row: SHARE SCREEN (Direct Live Cast Toggle) | ARGON 4 (Main Coding Studio)
+                // 2. Classic 2-Button Top Action Row: SHARE SCREEN | SMART ROUTINES
                 val screenCaptureState by com.example.service.ScreenCaptureSessionBus.state.collectAsState()
                 val isScreenShareActiveNow = multimodalLiveState.isScreenStreamEnabled &&
                     (screenCaptureState.hasMediaProjectionGrant || accessibilityState.isServiceEnabled)
@@ -437,7 +437,41 @@ fun AgentCommandScreen(
                     )
                 }
 
-                // 2B. Slim live bar (exact GitHub emerald-cyan glassmorphic strip)
+                // 3. Exact Neon-Green Rounded TRANSCRIPT Box right above the Center Globe (ARCHER on Left | YOU on Right)
+                ArcherTranscriptBox(
+                    archerText = archerTranscriptText,
+                    userText = userTranscriptText,
+                    isListening = voiceState.isListening,
+                    isSpeaking = voiceState.isSpeaking,
+                    isTyping = typedCommand.isNotBlank(),
+                    onReplaySpeech = onReplayLastSpeech,
+                    onStopSpeech = onStopSpeaking,
+                    onTapTranscript = { onOpenModal(JarvisNodeModal.CHAT_AND_MESSAGES) }
+                )
+
+                // 4. CLASSIC CENTER STAGE (Middle of Screen): 4 Left Pill Nodes (MEMORY, CHAT, SOUL, SETTINGS) + Circuit Traces + 3D Particle Globe + KEY/STOP/Speaker
+                JarvisCircuitAndGlobeStage(
+                    isSpeaking = multimodalLiveState.isAgentSpeakingLive || voiceState.isSpeaking,
+                    isListening = (multimodalLiveState.isLiveActive && multimodalLiveState.isWebSocketConnected &&
+                        !multimodalLiveState.isAgentSpeakingLive) || voiceState.isListening,
+                    isThinking = uiState is AgentUiState.Thinking,
+                    rmsLevel = maxOf(multimodalLiveState.liveRmsLevel, voiceState.rmsLevel),
+                    ttsEnabled = voiceState.ttsEnabled,
+                    onOpenNodeModal = onOpenModal,
+                    // Globe tap = Gemini Live (main assistant): tap to start, tap again to stop
+                    onGlobeTap = { requestOrToggleMultimodalLive() },
+                    onStopClick = {
+                        if (multimodalLiveState.isLiveActive) requestOrToggleMultimodalLive()
+                        else {
+                            onStopSpeaking()
+                            onStopVoiceListening()
+                        }
+                    },
+                    onToggleTts = onToggleTts,
+                    onOpenApiKeyClick = { showQuickGeminiKeyDialog = true }
+                )
+
+                // 5. Compact Live Control Strip below the Center Globe (Connect / Mic / Screen / Hub)
                 LiveCompactBar(
                     liveState = multimodalLiveState,
                     onToggleLive = requestOrToggleMultimodalLive,
@@ -446,12 +480,12 @@ fun AgentCommandScreen(
                     onOpenHub = { onOpenModal(JarvisNodeModal.MULTIMODAL_LIVE_API_HUB) }
                 )
 
-                // 2B-2. Real-Time Biometric Speaker Identification, Owner Voice Lock & Male/Female Gender HUD Pill
+                // 6. Real-Time Biometric Speaker Identification, Owner Voice Lock & Smart Balanced Anti-Spoof HUD Pill
                 VoiceBiometricsHudPillBar(
                     onSpeakStatus = onSpeakText
                 )
 
-                // 2B-3. Boss-Gated Autonomous Agent Brain v5.0 & Built-in Agent Terminal Bar
+                // 7. Boss-Gated Autonomous Agent Brain v5.0 & Built-in Agent Terminal Bar
                 val autonomousBrainState by com.example.service.AutonomousAgentBrain.state.collectAsState()
                 var showAgentTerminalModal by remember { mutableStateOf(false) }
                 val uiScope = androidx.compose.runtime.rememberCoroutineScope()
@@ -484,7 +518,7 @@ fun AgentCommandScreen(
                     )
                 }
 
-                // 2C. Real Google Drive Cloud Brain ('/AI_OS_Memory') Quick Connect & 100% Drive-Only Sync
+                // 8. One-Tap Permanent Google Drive Cloud Brain ('/AI_OS_Memory') & 100% Drive-Only Sync Card
                 val driveSyncState by com.example.service.GoogleDriveMemorySyncService.state.collectAsState()
                 var showDriveApiSetupDialog by remember { mutableStateOf(false) }
                 val localFootprintLabel = com.example.service.GoogleDriveMemorySyncService.formatHumanBytes(
@@ -498,7 +532,7 @@ fun AgentCommandScreen(
                         .background(Color(0xFF061611))
                         .border(
                             1.dp,
-                            if (driveSyncState.isConnected) MatrixGreen.copy(alpha = 0.65f) else CyberCyan.copy(alpha = 0.55f),
+                            if (driveSyncState.isConnected && !driveSyncState.needsReconnect) MatrixGreen.copy(alpha = 0.65f) else CyberCyan.copy(alpha = 0.55f),
                             RoundedCornerShape(10.dp)
                         )
                         .padding(horizontal = 10.dp, vertical = 6.dp),
@@ -507,25 +541,26 @@ fun AgentCommandScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (driveSyncState.isConnected) {
-                                "☁️ 100% Drive-Only: ${driveSyncState.linkedEmail} • Local: $localFootprintLabel"
+                            text = if (driveSyncState.isConnected && !driveSyncState.needsReconnect) {
+                                "☁️ অটো-ড্রাইভ: ${driveSyncState.linkedEmail} • Local: $localFootprintLabel"
                             } else {
-                                "☁️ Google Drive-Only Brain (/AI_OS_Memory) • কানেক্ট করুন"
+                                "☁️ Google Drive-Only (/AI_OS_Memory) • এক-ট্যাপ কানেক্ট"
                             },
-                            color = if (driveSyncState.isConnected) MatrixGreen else CyberCyan,
+                            color = if (driveSyncState.isConnected && !driveSyncState.needsReconnect) MatrixGreen else CyberCyan,
                             fontSize = 10.6.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = if (driveSyncState.isConnected && !driveSyncState.needsReconnect) {
-                                "সব ডাটা ড্রাইভে: মেমোরি ${driveSyncState.backedUpMemoriesCount} • চ্যাট ${driveSyncState.backedUpConversationsCount} • ফাইল ${driveSyncState.backedUpScreenshotsAndFilesCount}" +
-                                    (if (driveSyncState.pendingUploadsCount > 0) " • ⏳ অপেক্ষমাণ ${driveSyncState.pendingUploadsCount}" else " • 0 B মোবাইল")
-                            } else if (driveSyncState.lastErrorBn.isNotBlank()) {
-                                "❌ " + driveSyncState.lastErrorBn
-                            } else {
-                                driveSyncState.lastSyncStatusBn
+                            text = when {
+                                driveSyncState.isConnected && !driveSyncState.needsReconnect && driveSyncState.isTransientlyOffline ->
+                                    "📡 নেট দুর্বল/অফলাইন — ইন্টারনেট ফিরলেই অটো-সিঙ্ক হবে (লগইন স্থায়ী আছে)"
+                                driveSyncState.isConnected && !driveSyncState.needsReconnect ->
+                                    "সব ডাটা ড্রাইভে: মেমোরি ${driveSyncState.backedUpMemoriesCount} • চ্যাট ${driveSyncState.backedUpConversationsCount} • ফাইল ${driveSyncState.backedUpScreenshotsAndFilesCount}" +
+                                        (if (driveSyncState.pendingUploadsCount > 0) " • ⏳ অপেক্ষমাণ ${driveSyncState.pendingUploadsCount}" else " • স্থায়ী অটো-লগইন ✓")
+                                driveSyncState.lastErrorBn.isNotBlank() -> "❌ " + driveSyncState.lastErrorBn
+                                else -> driveSyncState.lastSyncStatusBn
                             },
                             color = Color(0xFFB5D8CC),
                             fontSize = 9.2.sp,
@@ -630,10 +665,10 @@ fun AgentCommandScreen(
                     val diagnosticText = com.example.service.GoogleDriveMemorySyncService.buildSetupDiagnosticBn(context)
                     AlertDialog(
                         onDismissRequest = { showDriveApiSetupDialog = false },
-                        containerColor = Color(0xFF0B192C),
+                        containerColor = Color(0xFF030D08),
                         title = {
                             Text(
-                                text = "☁️ Google Drive ব্রেইন — অবস্থা ও সমস্যা সমাধান",
+                                text = "☁️ Google Drive ব্রেইন — এক-ট্যাপ অটো-লগইন",
                                 color = MatrixGreen,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.ExtraBold
@@ -645,7 +680,7 @@ fun AgentCommandScreen(
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Text(
-                                    text = "এই AI-এর সব মেমোরি, কথোপকথন, কোড ও ভয়েস প্রোফাইল আপনার নিজের Google Drive-এর `/AI_OS_Memory`-এ নিজে নিজে সেভ ও রিস্টোর হয় — আলাদা কোনো সেভ বাটন লাগে না। কোনো ডেমো/ভুয়া অ্যাকাউন্ট নেই; শুধু আসল Google লগইন কাজ করে।",
+                                    text = "প্রথমবার Connect চাপলে Google-এর নিজস্ব নিরাপত্তার জন্য একবার Continue → Allow দিতে হয়। একবার Allow দিলে আপনার Gmail স্থায়ীভাবে অটো-কানেক্ট হয়ে যাবে—পরবর্তীতে অ্যাপ খুললে আর অনুমতি চাইবে না এবং সব ডাটা `/AI_OS_Memory`-এ অটো-সিঙ্ক হবে।",
                                     color = Color(0xFFD7F7EA),
                                     fontSize = 11.sp,
                                     lineHeight = 15.sp
@@ -679,7 +714,7 @@ fun AgentCommandScreen(
                                 ),
                                 modifier = Modifier.testTag("save_drive_api_config_button")
                             ) {
-                                Text("☁️ আবার Connect", fontWeight = FontWeight.ExtraBold, fontSize = 11.5.sp)
+                                Text("☁️ Connect / Sync", fontWeight = FontWeight.ExtraBold, fontSize = 11.5.sp)
                             }
                         },
                         dismissButton = {
@@ -698,40 +733,6 @@ fun AgentCommandScreen(
                         }
                     )
                 }
-
-                // 3. Exact Neon-Green Rounded TRANSCRIPT Box (ARCHER on Left | YOU on Right)
-                ArcherTranscriptBox(
-                    archerText = archerTranscriptText,
-                    userText = userTranscriptText,
-                    isListening = voiceState.isListening,
-                    isSpeaking = voiceState.isSpeaking,
-                    isTyping = typedCommand.isNotBlank(),
-                    onReplaySpeech = onReplayLastSpeech,
-                    onStopSpeech = onStopSpeaking,
-                    onTapTranscript = { onOpenModal(JarvisNodeModal.CHAT_AND_MESSAGES) }
-                )
-
-                // 4. Center Stage: 4 Left Pill Nodes (MEMORY, CHAT, SOUL, SETTINGS) + Circuit Traces + 3D Particle Globe + API KEY/STOP/Speaker
-                JarvisCircuitAndGlobeStage(
-                    isSpeaking = multimodalLiveState.isAgentSpeakingLive || voiceState.isSpeaking,
-                    isListening = (multimodalLiveState.isLiveActive && multimodalLiveState.isWebSocketConnected &&
-                        !multimodalLiveState.isAgentSpeakingLive) || voiceState.isListening,
-                    isThinking = uiState is AgentUiState.Thinking,
-                    rmsLevel = maxOf(multimodalLiveState.liveRmsLevel, voiceState.rmsLevel),
-                    ttsEnabled = voiceState.ttsEnabled,
-                    onOpenNodeModal = onOpenModal,
-                    // Globe tap = Gemini Live (main assistant): tap to start, tap again to stop
-                    onGlobeTap = { requestOrToggleMultimodalLive() },
-                    onStopClick = {
-                        if (multimodalLiveState.isLiveActive) requestOrToggleMultimodalLive()
-                        else {
-                            onStopSpeaking()
-                            onStopVoiceListening()
-                        }
-                    },
-                    onToggleTts = onToggleTts,
-                    onOpenApiKeyClick = { showQuickGeminiKeyDialog = true }
-                )
             }
 
             Spacer(modifier = Modifier.height(6.dp))

@@ -87,6 +87,8 @@ data class GoogleDriveSyncState(
     val isCloudApiVerified: Boolean = false,
     /** Connected before, but the token can no longer be refreshed silently -> user must tap Connect. */
     val needsReconnect: Boolean = false,
+    /** Temporary internet/network drop while already authorized — auto-retries silently without re-asking permission. */
+    val isTransientlyOffline: Boolean = false,
     val linkedEmail: String = "",
     val displayName: String = "",
     val driveFolderName: String = "AI_OS_Memory",
@@ -118,7 +120,7 @@ data class GoogleDriveSyncState(
     val pendingUploadsCount: Int = 0,
     val freedLocalCacheBytes: Long = 0L,
     val cloudBrainContextSummary: String = "",
-    val lastSyncStatusBn: String = "☁️ Google Drive কানেক্ট করা নেই — ☁️ Connect বাটনে ট্যাপ করুন",
+    val lastSyncStatusBn: String = "☁️ এক-ট্যাপে কানেক্ট করুন — একবার Allow দিলেই স্থায়ী অটো-লগইন চালু থাকবে",
     /** Human readable reason of the last failure (empty when everything is fine). */
     val lastErrorBn: String = "",
     val appSha1: String = "",
@@ -320,20 +322,39 @@ object GoogleDriveMemorySyncService {
                 lastSyncStatusBn = if (!firstTime) {
                     it.lastSyncStatusBn
                 } else if (connected) {
-                    "☁️ Drive ($email) — ব্রেইন সিঙ্ক চালু হচ্ছে..."
+                    "☁️ অটো-কানেক্টেড ($email) — স্থায়ী ড্রাইভ সিঙ্ক সচল..."
                 } else {
-                    "☁️ Google Drive কানেক্ট করা নেই — ☁️ Connect বাটনে ট্যাপ করুন"
+                    "☁️ এক-ট্যাপে কানেক্ট করুন — একবার Allow দিলেই স্থায়ী অটো-লগইন চালু থাকবে"
                 }
             )
         }
 
         if (firstTime) {
             startPeriodicLoop()
-            if (connected) {
-                scope.launch {
-                    delay(1_500L)
+            scope.launch {
+                delay(900L)
+                if (connected) {
                     syncAllAppDataToDriveNow(appCtx, speakResult = false)
+                } else {
+                    // Silent auto-login check: if Google Play Services already holds a previously granted Drive consent,
+                    // auto-connect permanently in the background without popping any UI!
+                    trySilentAutoReconnectOnLaunch(appCtx)
                 }
+            }
+        }
+    }
+
+    private suspend fun trySilentAutoReconnectOnLaunch(ctx: Context) {
+        val acc = savedAccount(ctx)
+        val out = authorize(ctx)
+        if (out is AuthOutcome.Token) {
+            completeConnection(ctx, out.token, onStatusSpoken = {}, speakOnSuccess = false)
+            return
+        }
+        if (acc != null) {
+            val fallbackTok = trySilentGoogleAuthUtilToken(ctx, acc)
+            if (!fallbackTok.isNullOrBlank()) {
+                completeConnection(ctx, fallbackTok, onStatusSpoken = {}, speakOnSuccess = false)
             }
         }
     }
@@ -399,9 +420,19 @@ object GoogleDriveMemorySyncService {
         cachedTokenExpiryMs = System.currentTimeMillis() + TOKEN_LIFETIME_MS
     }
 
+    private suspend fun trySilentGoogleAuthUtilToken(ctx: Context, account: Account): String? =
+        withContext(Dispatchers.IO) {
+            try {
+                GoogleAuthUtil.getToken(ctx, account, "oauth2:${DriveScopes.DRIVE_FILE}")
+            } catch (_: Exception) {
+                null
+            }
+        }
+
     /**
      * ALWAYS returns a fresh-enough OAuth token (cached for 45 min, silently renewed afterwards).
-     * The old code cached one token forever, so after ~1 hour every Drive call silently failed.
+     * Uses dual-layer silent refresh (AuthorizationClient + GoogleAuthUtil fallback) and never falsely
+     * forces a user reconnect on temporary network drops.
      */
     private suspend fun getAccessToken(ctx: Context, forceRefresh: Boolean = false): String? =
         tokenMutex.withLock {
@@ -414,21 +445,50 @@ object GoogleDriveMemorySyncService {
                 cachedToken = ""
                 withContext(Dispatchers.IO) { runCatching { GoogleAuthUtil.clearToken(ctx, old) } }
             }
-            if (!prefs(ctx).getBoolean(KEY_CONNECTED, false) && cachedToken.isBlank() && !authInProgress) {
+            val wasConnected = prefs(ctx).getBoolean(KEY_CONNECTED, false)
+            if (!wasConnected && cachedToken.isBlank() && !authInProgress) {
                 return@withLock null
             }
+            val account = savedAccount(ctx)
             when (val out = authorize(ctx)) {
                 is AuthOutcome.Token -> {
                     cacheToken(out.token)
+                    _state.update { it.copy(needsReconnect = false, isTransientlyOffline = false, lastErrorBn = "") }
                     out.token
                 }
                 is AuthOutcome.NeedsConsent -> {
-                    markNeedsReconnect("Google Drive-এর অনুমতি নবায়ন করতে হবে।")
-                    null
+                    // Before asking the user to re-approve, try silent token retrieval for the already-linked account
+                    val silentFallback = if (account != null) trySilentGoogleAuthUtilToken(ctx, account) else null
+                    if (!silentFallback.isNullOrBlank()) {
+                        cacheToken(silentFallback)
+                        _state.update { it.copy(needsReconnect = false, isTransientlyOffline = false, lastErrorBn = "") }
+                        silentFallback
+                    } else {
+                        markNeedsReconnect("Google Drive-এর অনুমতি একবার নবায়ন করতে হবে।")
+                        null
+                    }
                 }
                 is AuthOutcome.Failed -> {
-                    markNeedsReconnect(describeAuthFailure(ctx, out.code, out.message))
-                    null
+                    // Try silent fallback first on transient API failures
+                    val silentFallback = if (account != null) trySilentGoogleAuthUtilToken(ctx, account) else null
+                    if (!silentFallback.isNullOrBlank()) {
+                        cacheToken(silentFallback)
+                        _state.update { it.copy(needsReconnect = false, isTransientlyOffline = false, lastErrorBn = "") }
+                        silentFallback
+                    } else if (out.code == 7 || out.code == 12502 || out.message.contains("network", ignoreCase = true)) {
+                        // Transient network issue — keep connection intact and auto-retry when internet returns!
+                        _state.update {
+                            it.copy(
+                                isSyncing = false,
+                                isTransientlyOffline = true,
+                                lastSyncStatusBn = "📡 ইন্টারনেট দুর্বল/অফলাইন — নেট ফিরে এলে অটো-সিঙ্ক হবে (লগইন সুরক্ষিত)"
+                            )
+                        }
+                        null
+                    } else {
+                        markNeedsReconnect(describeAuthFailure(ctx, out.code, out.message))
+                        null
+                    }
                 }
             }
         }
@@ -440,9 +500,10 @@ object GoogleDriveMemorySyncService {
         _state.update {
             it.copy(
                 needsReconnect = true,
+                isTransientlyOffline = false,
                 isSyncing = false,
                 lastErrorBn = reasonBn,
-                lastSyncStatusBn = "🔁 Drive-এর অনুমতি নবায়ন দরকার — ☁️ Connect চাপুন (ডাটা ফোনে সুরক্ষিত আছে)"
+                lastSyncStatusBn = "🔁 Drive-এর অনুমতি নবায়ন দরকার — এক-ট্যাপে ☁️ Connect চাপুন"
             )
         }
     }
@@ -451,7 +512,7 @@ object GoogleDriveMemorySyncService {
         _state.update { it.copy(lastErrorBn = reasonBn) }
     }
 
-    /** Connect button. When Google needs consent the sheet is shown through MainActivity's launcher. */
+    /** Unified 1-Tap Connect button. Triggers Google's single native authorization sheet once; afterwards auto-renews permanently. */
     fun startDirectDriveAuthorization(
         context: Context,
         onStatusSpoken: (String) -> Unit = {}
@@ -460,22 +521,35 @@ object GoogleDriveMemorySyncService {
         init(appCtx)
         val st = _state.value
         if (st.isConnected && !st.needsReconnect) {
-            // Already healthy: the button simply means "sync now".
             triggerFullSyncFromUi(appCtx, onStatusSpoken)
             return
         }
         authInProgress = true
         _state.update {
-            it.copy(isSyncing = true, lastErrorBn = "", lastSyncStatusBn = "☁️ Google অ্যাকাউন্ট যাচাই হচ্ছে...")
+            it.copy(
+                isSyncing = true,
+                isTransientlyOffline = false,
+                lastErrorBn = "",
+                lastSyncStatusBn = "☁️ Google অ্যাকাউন্ট সরাসরি যাচাই হচ্ছে..."
+            )
         }
         scope.launch {
+            // Fast silent path if saved account already has valid silent token
+            val existingAcc = savedAccount(appCtx)
             when (val out = authorize(appCtx)) {
-                is AuthOutcome.Token -> completeConnection(appCtx, out.token, onStatusSpoken)
+                is AuthOutcome.Token -> completeConnection(appCtx, out.token, onStatusSpoken, speakOnSuccess = true)
                 is AuthOutcome.NeedsConsent -> {
-                    _state.update {
-                        it.copy(lastSyncStatusBn = "☁️ Google-এর স্ক্রিনে Drive অনুমতিতে 'Allow' দিন...")
+                    val silentTok = if (existingAcc != null) trySilentGoogleAuthUtilToken(appCtx, existingAcc) else null
+                    if (!silentTok.isNullOrBlank()) {
+                        completeConnection(appCtx, silentTok, onStatusSpoken, speakOnSuccess = true)
+                    } else {
+                        _state.update {
+                            it.copy(
+                                lastSyncStatusBn = "☁️ প্রথমবার Google স্ক্রিনে Continue → Allow দিন — এরপর স্থায়ী অটো-লগইন চালু থাকবে"
+                            )
+                        }
+                        _pendingAuthIntentSender.value = IntentSenderRequest.Builder(out.pendingIntent).build()
                     }
-                    _pendingAuthIntentSender.value = IntentSenderRequest.Builder(out.pendingIntent).build()
                 }
                 is AuthOutcome.Failed -> failConnection(appCtx, out.code, out.message)
             }
@@ -556,7 +630,8 @@ object GoogleDriveMemorySyncService {
     private suspend fun completeConnection(
         ctx: Context,
         token: String,
-        onStatusSpoken: (String) -> Unit
+        onStatusSpoken: (String) -> Unit,
+        speakOnSuccess: Boolean = true
     ) {
         cacheToken(token)
         authInProgress = true
@@ -572,11 +647,15 @@ object GoogleDriveMemorySyncService {
             it.copy(
                 isConnected = true,
                 needsReconnect = false,
+                isTransientlyOffline = false,
                 lastErrorBn = "",
-                lastSyncStatusBn = "✅ Drive কানেক্টেড (${it.linkedEmail}) — ব্রেইন রিস্টোর ও সিঙ্ক হচ্ছে..."
+                lastSyncStatusBn = "✅ স্থায়ী অটো-কানেক্টেড (${it.linkedEmail}) — ব্রেইন সিঙ্ক হচ্ছে..."
             )
         }
-        syncAllAppDataToDriveNow(ctx, speakResult = true, onStatusSpoken = onStatusSpoken)
+        if (speakOnSuccess) {
+            onStatusSpoken("জি স্যার, Google Drive স্থায়ীভাবে কানেক্ট হয়ে গেছে—এখন থেকে আর আলাদা অনুমতি লাগবে না, সব ডাটা নিজে নিজে সিঙ্ক হবে।")
+        }
+        syncAllAppDataToDriveNow(ctx, speakResult = false, onStatusSpoken = onStatusSpoken)
     }
 
     private fun failConnection(ctx: Context, code: Int, message: String) {

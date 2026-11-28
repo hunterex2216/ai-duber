@@ -84,6 +84,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.service.AntiSpoofMode
 import com.example.service.DetectedSpeakerGender
 import com.example.service.SpeakerRole
 import com.example.service.VoiceBiometricsEngine
@@ -613,8 +614,13 @@ fun VoiceBiometricsDetailSheet(
                         onToggleVoiceLock = { enabled ->
                             VoiceBiometricsEngine.setVoiceSecurityLockEnabled(context, enabled)
                         },
-                        onToggleAntiSpoofStrict = { strict ->
-                            VoiceBiometricsEngine.setAntiSpoofStrictMode(context, strict)
+                        onSelectAntiSpoofMode = { mode ->
+                            val msg = VoiceBiometricsEngine.setAntiSpoofMode(context, mode)
+                            onSpeakStatus(msg)
+                        },
+                        onRecalibrateMicLiveness = {
+                            val msg = VoiceBiometricsEngine.recalibrateMicLivenessBaseline(context)
+                            onSpeakStatus(msg)
                         },
                         onToggleAutoLearning = { enabled ->
                             VoiceBiometricsEngine.setAutoLearningEnabled(context, enabled)
@@ -1276,11 +1282,13 @@ private fun PermissionToggleRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SecurityAndLogsTab(
     bioState: VoiceBiometricsState,
     onToggleVoiceLock: (Boolean) -> Unit,
-    onToggleAntiSpoofStrict: (Boolean) -> Unit,
+    onSelectAntiSpoofMode: (AntiSpoofMode) -> Unit,
+    onRecalibrateMicLiveness: () -> Unit,
     onToggleAutoLearning: (Boolean) -> Unit,
     onClearLogs: () -> Unit
 ) {
@@ -1319,27 +1327,82 @@ private fun SecurityAndLogsTab(
 
             HorizontalDivider(color = BioDividerDark)
 
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Default.Shield, contentDescription = null, tint = AmberWarning, modifier = Modifier.size(18.dp))
-                    Column {
-                        Text("অ্যান্টি-স্পুফিং Strict শিল্ড (স্পিকার ব্লক)", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
-                        Text("রেকর্ডেড বা ফোনের স্পিকার থেকে চালানো ভয়েস সাথে সাথে ব্লক করবে", color = BioMutedSlate, fontSize = 10.sp)
+                    Icon(Icons.Default.Shield, contentDescription = null, tint = EmeraldSuccess, modifier = Modifier.size(18.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "অ্যান্টি-স্পুফিং শিল্ড (${bioState.antiSpoofMode.labelBn})",
+                            color = Color.White,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = bioState.antiSpoofMode.descBn,
+                            color = BioMutedSlate,
+                            fontSize = 10.sp
+                        )
                     }
                 }
-                Switch(
-                    checked = bioState.antiSpoofStrictMode,
-                    onCheckedChange = onToggleAntiSpoofStrict,
-                    colors = SwitchDefaults.colors(checkedThumbColor = Color.Black, checkedTrackColor = AmberWarning)
-                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    AntiSpoofMode.entries.forEach { mode ->
+                        val isSelected = bioState.antiSpoofMode == mode
+                        val chipAccent = when (mode) {
+                            AntiSpoofMode.SMART_BALANCED -> EmeraldSuccess
+                            AntiSpoofMode.WARN_ONLY -> ElectricCyan
+                            AntiSpoofMode.HIGH_SECURITY -> AmberWarning
+                        }
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = { onSelectAntiSpoofMode(mode) },
+                            label = {
+                                Text(
+                                    text = mode.labelBn,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = if (isSelected) FontWeight.ExtraBold else FontWeight.Medium
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = chipAccent.copy(alpha = 0.22f),
+                                selectedLabelColor = chipAccent,
+                                labelColor = BioMutedSlate
+                            ),
+                            modifier = Modifier.testTag("antispoof_mode_${mode.id.lowercase()}")
+                        )
+                    }
+                }
+                OutlinedButton(
+                    onClick = onRecalibrateMicLiveness,
+                    border = BorderStroke(1.dp, EmeraldSuccess.copy(alpha = 0.55f)),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(36.dp)
+                        .testTag("recalibrate_mic_liveness_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Mic,
+                        contentDescription = "মাইক লাইভনেস বেসলাইন রিসেট",
+                        tint = EmeraldSuccess,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "মাইক লাইভনেস রিসেট / রি-ক্যালিব্রেট (আসল ভয়েস ফিক্স)",
+                        color = EmeraldSuccess,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
 
             HorizontalDivider(color = BioDividerDark)
