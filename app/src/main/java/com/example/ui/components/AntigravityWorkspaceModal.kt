@@ -353,13 +353,19 @@ fun AntigravityWorkspaceModal(
                             AndroidView(
                                 factory = { ctx ->
                                     WebView(ctx).apply {
+                                        setBackgroundColor(android.graphics.Color.parseColor("#050912"))
                                         settings.javaScriptEnabled = true
+                                        settings.domStorageEnabled = true
                                         webViewClient = WebViewClient()
-                                        loadDataWithBaseURL(null, htmlContent, "text/html", "UTF-8", null)
+                                        tag = htmlContent
+                                        loadDataWithBaseURL("https://localhost/", htmlContent, "text/html", "UTF-8", null)
                                     }
                                 },
                                 update = { webView ->
-                                    webView.loadDataWithBaseURL(null, htmlContent, "text/html", "UTF-8", null)
+                                    if (webView.tag != htmlContent) {
+                                        webView.tag = htmlContent
+                                        webView.loadDataWithBaseURL("https://localhost/", htmlContent, "text/html", "UTF-8", null)
+                                    }
                                 },
                                 modifier = Modifier.fillMaxSize()
                             )
