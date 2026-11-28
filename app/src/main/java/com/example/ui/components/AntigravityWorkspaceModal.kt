@@ -492,10 +492,10 @@ fun AntigravityWorkspaceModal(
                                         Button(
                                             onClick = {
                                                 scope.launch {
-                                                    val res = withContext(Dispatchers.IO) {
-                                                        HybridAdbBridgeEngine.executeHybridCommand(context, adbCmdDraft)
+                                                    val (_, out) = withContext(Dispatchers.IO) {
+                                                        HybridAdbBridgeEngine.handleCliCommand(context, listOf("shell", adbCmdDraft))
                                                     }
-                                                    adbOutput = res.ifBlank { "(no output)" }
+                                                    adbOutput = out.ifBlank { "(no output)" }
                                                 }
                                             },
                                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF38BDF8), contentColor = Color(0xFF050912)),
