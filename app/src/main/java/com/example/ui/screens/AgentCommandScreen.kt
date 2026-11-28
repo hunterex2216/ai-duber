@@ -1189,7 +1189,12 @@ fun AgentCommandScreen(
                 )
             }
 
-            JarvisNodeModal.CODING_AND_ARGON,
+            JarvisNodeModal.CODING_AND_ARGON -> {
+                com.example.ui.components.AntigravityWorkspaceModal(
+                    onDismiss = { onOpenModal(JarvisNodeModal.NONE) },
+                    onAskAgent = { prompt -> onSendCommand(prompt) }
+                )
+            }
             JarvisNodeModal.LIVE_CAMERA_VISION,
             JarvisNodeModal.NONE -> Unit
         }
