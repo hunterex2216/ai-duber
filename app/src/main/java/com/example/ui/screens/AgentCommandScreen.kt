@@ -540,11 +540,18 @@ fun AgentCommandScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
+                        val authBadge = when {
+                            driveSyncState.authMethodLabel == "BROWSER_OAUTH2" && driveSyncState.hasPermanentRefreshToken -> "OAuth2 Refresh ✓"
+                            driveSyncState.authMethodLabel == "BROWSER_OAUTH2" -> "Browser OAuth2 ✓"
+                            driveSyncState.authMethodLabel == "PLAY_SERVICES" -> "Play Auth ✓"
+                            else -> "স্থায়ী অটো-লগইন ✓"
+                        }
+                        val quotaSnippet = driveSyncState.driveQuotaSummary.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
                         Text(
                             text = if (driveSyncState.isConnected && !driveSyncState.needsReconnect) {
-                                "☁️ অটো-ড্রাইভ: ${driveSyncState.linkedEmail} • Local: $localFootprintLabel"
+                                "☁️ ব্রেইন ড্রাইভ: ${driveSyncState.linkedEmail}$quotaSnippet"
                             } else {
-                                "☁️ Google Drive-Only (/AI_OS_Memory) • এক-ট্যাপ কানেক্ট"
+                                "☁️ Google Drive ব্রেইন (/AI_OS_Memory) • এক-ট্যাপ OAuth2"
                             },
                             color = if (driveSyncState.isConnected && !driveSyncState.needsReconnect) MatrixGreen else CyberCyan,
                             fontSize = 10.6.sp,
@@ -557,8 +564,8 @@ fun AgentCommandScreen(
                                 driveSyncState.isConnected && !driveSyncState.needsReconnect && driveSyncState.isTransientlyOffline ->
                                     "📡 নেট দুর্বল/অফলাইন — ইন্টারনেট ফিরলেই অটো-সিঙ্ক হবে (লগইন স্থায়ী আছে)"
                                 driveSyncState.isConnected && !driveSyncState.needsReconnect ->
-                                    "সব ডাটা ড্রাইভে: মেমোরি ${driveSyncState.backedUpMemoriesCount} • চ্যাট ${driveSyncState.backedUpConversationsCount} • ফাইল ${driveSyncState.backedUpScreenshotsAndFilesCount}" +
-                                        (if (driveSyncState.pendingUploadsCount > 0) " • ⏳ অপেক্ষমাণ ${driveSyncState.pendingUploadsCount}" else " • স্থায়ী অটো-লগইন ✓")
+                                    "মেমোরি ${driveSyncState.backedUpMemoriesCount} • চ্যাট ${driveSyncState.backedUpConversationsCount} • ফাইল ${driveSyncState.backedUpScreenshotsAndFilesCount} • Local $localFootprintLabel" +
+                                        (if (driveSyncState.pendingUploadsCount > 0) " • ⏳ অপেক্ষমাণ ${driveSyncState.pendingUploadsCount}" else " • $authBadge")
                                 driveSyncState.lastErrorBn.isNotBlank() -> "❌ " + driveSyncState.lastErrorBn
                                 else -> driveSyncState.lastSyncStatusBn
                             },
@@ -663,12 +670,17 @@ fun AgentCommandScreen(
 
                 if (showDriveApiSetupDialog) {
                     val diagnosticText = com.example.service.GoogleDriveMemorySyncService.buildSetupDiagnosticBn(context)
+                    var showCustomClientEditor by remember { mutableStateOf(driveSyncState.hasCustomOAuthClient) }
+                    var customClientIdInput by remember {
+                        mutableStateOf(com.example.service.GoogleDriveOAuth2PkceManager.getCustomClientId(context))
+                    }
+                    var customClientSecretInput by remember { mutableStateOf("") }
                     AlertDialog(
                         onDismissRequest = { showDriveApiSetupDialog = false },
                         containerColor = Color(0xFF030D08),
                         title = {
                             Text(
-                                text = "☁️ Google Drive ব্রেইন — এক-ট্যাপ অটো-লগইন",
+                                text = "☁️ Google Drive ব্রেইন — Browser OAuth2 (rclone)",
                                 color = MatrixGreen,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.ExtraBold
@@ -680,21 +692,259 @@ fun AgentCommandScreen(
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Text(
-                                    text = "প্রথমবার Connect চাপলে Google-এর নিজস্ব নিরাপত্তার জন্য একবার Continue → Allow দিতে হয়। একবার Allow দিলে আপনার Gmail স্থায়ীভাবে অটো-কানেক্ট হয়ে যাবে—পরবর্তীতে অ্যাপ খুললে আর অনুমতি চাইবে না এবং সব ডাটা `/AI_OS_Memory`-এ অটো-সিঙ্ক হবে।",
+                                    text = "rclone-এর মতোই ব্রাউজারে Google-এর এক-পাতার স্ক্রিনে Continue চাপলেই সরাসরি Archer AI-তে ফিরে আসবে এবং Encrypted Refresh Token দিয়ে স্থায়ী অটো-লগইন ও `/AI_OS_Memory` ব্রেইন সিঙ্ক চালু থাকবে। ব্রাউজার না পারলে Play Services অটো-ব্যাকআপ হিসেবে কাজ করবে।",
                                     color = Color(0xFFD7F7EA),
                                     fontSize = 11.sp,
                                     lineHeight = 15.sp
                                 )
+
+                                // Primary & Backup Connection Engine Buttons
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Button(
+                                        onClick = {
+                                            com.example.service.GoogleDriveMemorySyncService.startBrowserOAuth2Authorization(
+                                                context = context,
+                                                onStatusSpoken = onSpeakText
+                                            )
+                                            showDriveApiSetupDialog = false
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = MatrixGreen,
+                                            contentColor = Color.Black
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("drive_dialog_browser_oauth2_button")
+                                    ) {
+                                        Text(
+                                            text = "🌐 Browser OAuth2 Connect (rclone স্টাইল)",
+                                            fontWeight = FontWeight.ExtraBold,
+                                            fontSize = 11.5.sp
+                                        )
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = {
+                                            com.example.service.GoogleDriveMemorySyncService.startPlayServicesDriveAuthorization(
+                                                context = context,
+                                                onStatusSpoken = onSpeakText
+                                            )
+                                            showDriveApiSetupDialog = false
+                                        },
+                                        border = BorderStroke(1.dp, CyberCyan.copy(alpha = 0.85f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("drive_dialog_play_services_backup_button")
+                                    ) {
+                                        Text(
+                                            text = "🛡️ Play Services ব্যাকআপ কানেক্ট",
+                                            color = CyberCyan,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                }
+
+                                // Full Drive Scope Toggle (rclone mode vs smart drive.file full quota)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Color(0xFF061B12))
+                                        .border(1.dp, MatrixGreen.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "পুরো Google Drive এক্সেস (rclone মোড)",
+                                            color = Color(0xFFE6FFF2),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            text = if (driveSyncState.fullDriveScopeEnabled) {
+                                                "চালু: পুরো Drive ফাইল দেখার ও ম্যানেজ করার এক্সেস"
+                                            } else {
+                                                "ডিফল্ট: স্মার্ট ব্রেইন মোড (পুরো Drive কোটা + কম ওয়ার্নিং)"
+                                            },
+                                            color = Color(0xFF9EC7B8),
+                                            fontSize = 9.5.sp,
+                                            lineHeight = 13.sp
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Switch(
+                                        checked = driveSyncState.fullDriveScopeEnabled,
+                                        onCheckedChange = { enabled ->
+                                            com.example.service.GoogleDriveMemorySyncService.setFullDriveScopeEnabled(
+                                                context = context,
+                                                enabled = enabled
+                                            )
+                                        },
+                                        modifier = Modifier.testTag("drive_full_scope_toggle")
+                                    )
+                                }
+
+                                // Optional Custom Desktop OAuth Client (Exact rclone 127.0.0.1 loopback mode)
+                                OutlinedButton(
+                                    onClick = { showCustomClientEditor = !showCustomClientEditor },
+                                    border = BorderStroke(1.dp, MatrixGreen.copy(alpha = 0.45f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("drive_custom_oauth_toggle_button")
+                                ) {
+                                    Text(
+                                        text = if (showCustomClientEditor) {
+                                            "▲ কাস্টম OAuth Client (127.0.0.1 লুপব্যাক) লুকান"
+                                        } else {
+                                            "⚙️ কাস্টম OAuth Client ID (rclone 127.0.0.1 লুপব্যাক)"
+                                        },
+                                        color = MatrixGreen,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+
+                                AnimatedVisibility(visible = showCustomClientEditor) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(Color(0xFF05150E))
+                                            .border(1.dp, CyberCyan.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                                            .padding(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "Google Cloud Desktop OAuth Client ID দিলে rclone-এর মতোই 127.0.0.1 লুপব্যাকে কাজ করবে (Keystore AES-256 এনক্রিপ্টেড)।",
+                                            color = Color(0xFFB5D8CC),
+                                            fontSize = 9.8.sp,
+                                            lineHeight = 13.sp
+                                        )
+                                        OutlinedTextField(
+                                            value = customClientIdInput,
+                                            onValueChange = { customClientIdInput = it },
+                                            label = { Text("Desktop OAuth Client ID", fontSize = 10.sp) },
+                                            placeholder = { Text("xxxx.apps.googleusercontent.com", fontSize = 10.sp) },
+                                            singleLine = true,
+                                            colors = OutlinedTextFieldDefaults.colors(
+                                                focusedBorderColor = MatrixGreen,
+                                                unfocusedBorderColor = Color(0xFF285845),
+                                                focusedTextColor = Color(0xFFE6FFF2),
+                                                unfocusedTextColor = Color(0xFFD7F7EA),
+                                                focusedLabelColor = MatrixGreen,
+                                                unfocusedLabelColor = Color(0xFF8AB5A4)
+                                            ),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("drive_custom_client_id_input")
+                                        )
+                                        OutlinedTextField(
+                                            value = customClientSecretInput,
+                                            onValueChange = { customClientSecretInput = it },
+                                            label = { Text("Client Secret (ঐচ্ছিক)", fontSize = 10.sp) },
+                                            placeholder = { Text("Desktop client-এর ক্ষেত্রে প্রয়োজন হলে দিন", fontSize = 10.sp) },
+                                            singleLine = true,
+                                            colors = OutlinedTextFieldDefaults.colors(
+                                                focusedBorderColor = CyberCyan,
+                                                unfocusedBorderColor = Color(0xFF285845),
+                                                focusedTextColor = Color(0xFFE6FFF2),
+                                                unfocusedTextColor = Color(0xFFD7F7EA),
+                                                focusedLabelColor = CyberCyan,
+                                                unfocusedLabelColor = Color(0xFF8AB5A4)
+                                            ),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("drive_custom_client_secret_input")
+                                        )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Button(
+                                                onClick = {
+                                                    com.example.service.GoogleDriveMemorySyncService.saveCustomOAuthClientConfig(
+                                                        context = context,
+                                                        clientId = customClientIdInput,
+                                                        clientSecret = customClientSecretInput
+                                                    )
+                                                    android.widget.Toast.makeText(
+                                                        context,
+                                                        "✓ কাস্টম OAuth Client সেভ হয়েছে",
+                                                        android.widget.Toast.LENGTH_SHORT
+                                                    ).show()
+                                                },
+                                                colors = ButtonDefaults.buttonColors(
+                                                    containerColor = CyberCyan,
+                                                    contentColor = Color.Black
+                                                ),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .testTag("drive_save_custom_client_button")
+                                            ) {
+                                                Text("💾 সেভ", fontWeight = FontWeight.Bold, fontSize = 10.5.sp)
+                                            }
+                                            OutlinedButton(
+                                                onClick = {
+                                                    customClientIdInput = ""
+                                                    customClientSecretInput = ""
+                                                    com.example.service.GoogleDriveMemorySyncService.clearCustomOAuthClientConfig(context)
+                                                },
+                                                border = BorderStroke(1.dp, Color(0xFF64748B)),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .testTag("drive_clear_custom_client_button")
+                                            ) {
+                                                Text("মুছুন", color = Color(0xFFCBD5E1), fontSize = 10.5.sp)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (driveSyncState.isConnected) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                com.example.service.GoogleDriveMemorySyncService.changeGoogleAccount(context)
+                                                showDriveApiSetupDialog = false
+                                            },
+                                            border = BorderStroke(1.dp, CyberCyan.copy(alpha = 0.7f)),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .testTag("drive_switch_account_button")
+                                        ) {
+                                            Text("🔄 অ্যাকাউন্ট", color = CyberCyan, fontSize = 10.sp)
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                com.example.service.GoogleDriveMemorySyncService.disconnectGoogleDrive(context)
+                                                showDriveApiSetupDialog = false
+                                            },
+                                            border = BorderStroke(1.dp, Color(0xFFFF4D6D).copy(alpha = 0.8f)),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .testTag("drive_disconnect_button")
+                                        ) {
+                                            Text("🚪 লগআউট", color = Color(0xFFFF4D6D), fontSize = 10.sp)
+                                        }
+                                    }
+                                }
+
                                 Text(
                                     text = "অবস্থা: ${driveSyncState.lastSyncStatusBn}",
                                     color = Color(0xFFB5D8CC),
-                                    fontSize = 10.5.sp,
+                                    fontSize = 10.2.sp,
                                     lineHeight = 14.sp
                                 )
                                 Text(
                                     text = diagnosticText,
                                     color = Color(0xFFFBBF24),
-                                    fontSize = 10.5.sp,
+                                    fontSize = 10.sp,
                                     lineHeight = 14.sp
                                 )
                             }

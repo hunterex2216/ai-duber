@@ -3,6 +3,7 @@ package com.example
 import android.content.Context
 import android.content.Intent
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.ActionMode
@@ -62,6 +63,7 @@ class MainActivity : ComponentActivity() {
 
         // STEP 1: Configure App Check with launch intent before any UI or Firebase operations
         configureAppCheck(this, intent)
+        handleOAuthRedirectIntentIfPresent(intent)
 
         // Enable lock-screen visibility and screen wake so "Hey Cube / Archer" works even when locked
         enableLockScreenWakeFlags()
@@ -118,8 +120,20 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         configureAppCheck(this, intent)
+        handleOAuthRedirectIntentIfPresent(intent)
         if (intent.getBooleanExtra(CubeWakeWordService.EXTRA_WOKE_BY_CUBE, false)) {
             CubeSentinelBus.emitWakeWordDetected()
+        }
+    }
+
+    private fun handleOAuthRedirectIntentIfPresent(incomingIntent: Intent?) {
+        val uri = incomingIntent?.data ?: return
+        if (com.example.service.GoogleDriveOAuth2PkceManager.isExpectedOAuthCallbackUri(uri)) {
+            com.example.service.GoogleDriveMemorySyncService.handleOAuthBrowserRedirectUri(
+                context = applicationContext,
+                uri = uri
+            )
+            incomingIntent.data = null
         }
     }
 
@@ -182,6 +196,34 @@ fun OmniAgentApp(
             data = result.data,
             onStatusSpoken = { msg -> viewModel.speakTextAloud(msg) }
         )
+    }
+
+    val pendingBrowserAuthUrl by com.example.service.GoogleDriveMemorySyncService.pendingBrowserAuthUrl.collectAsStateWithLifecycle()
+    LaunchedEffect(pendingBrowserAuthUrl) {
+        val authUrl = pendingBrowserAuthUrl ?: return@LaunchedEffect
+        com.example.service.GoogleDriveMemorySyncService.consumePendingBrowserAuthUrl()
+        val parsedUri = Uri.parse(authUrl)
+        val launched = runCatching {
+            val chromeIntent = Intent(Intent.ACTION_VIEW, parsedUri).apply {
+                setPackage("com.android.chrome")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (chromeIntent.resolveActivity(context.packageManager) != null) {
+                context.startActivity(chromeIntent)
+            } else {
+                val browserIntent = Intent(Intent.ACTION_VIEW, parsedUri).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(browserIntent)
+            }
+        }.isSuccess
+        if (!launched) {
+            com.example.service.GoogleDriveMemorySyncService.startPlayServicesDriveAuthorization(
+                context = context,
+                onStatusSpoken = { msg -> viewModel.speakTextAloud(msg) }
+            )
+        }
     }
 
     val pendingDriveIntentSender by com.example.service.GoogleDriveMemorySyncService.pendingAuthIntentSender.collectAsStateWithLifecycle()

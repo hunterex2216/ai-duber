@@ -62,12 +62,13 @@ import kotlin.coroutines.resume
 import kotlin.math.abs
 
 /**
- * Only ONE Drive scope is requested: `drive.file` (files/folders created by this app).
- * Gmail / appdata scopes were removed on purpose — extra restricted scopes were the reason the
- * Google consent screen kept failing on unverified builds.
+ * Default scope is `drive.file` (uses 100% of user's Google Drive quota for Archer AI Brain files
+ * with minimal consent warnings). Users can optionally enable full `drive` scope (rclone mode)
+ * from Drive Settings.
  */
 object DriveScopes {
     const val DRIVE_FILE = "https://www.googleapis.com/auth/drive.file"
+    const val DRIVE_FULL = "https://www.googleapis.com/auth/drive"
 }
 
 data class DriveCloudMemoryItem(
@@ -120,9 +121,14 @@ data class GoogleDriveSyncState(
     val pendingUploadsCount: Int = 0,
     val freedLocalCacheBytes: Long = 0L,
     val cloudBrainContextSummary: String = "",
-    val lastSyncStatusBn: String = "☁️ এক-ট্যাপে কানেক্ট করুন — একবার Allow দিলেই স্থায়ী অটো-লগইন চালু থাকবে",
+    val lastSyncStatusBn: String = "☁️ এক-ট্যাপে কানেক্ট করুন — ব্রাউজার OAuth2 বা Play Services-এ স্থায়ী অটো-লগইন",
     /** Human readable reason of the last failure (empty when everything is fine). */
     val lastErrorBn: String = "",
+    val authMethodLabel: String = "NONE",
+    val hasPermanentRefreshToken: Boolean = false,
+    val fullDriveScopeEnabled: Boolean = false,
+    val hasCustomOAuthClient: Boolean = false,
+    val customOAuthClientIdPreview: String = "",
     val appSha1: String = "",
     val appPackageName: String = "",
     val recentCloudFiles: List<DriveCloudMemoryItem> = emptyList()
@@ -155,8 +161,11 @@ object GoogleDriveMemorySyncService {
     private const val PREFS_NAME = "archer_gdrive_brain_v2"
     private const val LEGACY_PREFS_NAME = "archer_gdrive_5tb_sync_prefs"
 
-    /** SHA-1 of the signing key that is registered for the Android OAuth client in google-services.json. */
-    private const val EXPECTED_CERT_SHA1 = "a0ce22dd11e0a9f201b6158be7204fd75bcb93a1"
+    /** SHA-1s registered for Android OAuth clients (AI Studio google-services.json + GitHub CI release keystore). */
+    private val EXPECTED_CERT_SHA1S = setOf(
+        "7b3fa5ea1c7df96b5d733cbc02877ada8d00eed6",
+        "a0ce22dd11e0a9f201b6158be7204fd75bcb93a1"
+    )
 
     private const val KEY_LINKED_EMAIL = "linked_email"
     private const val KEY_DISPLAY_NAME = "display_name"
@@ -246,7 +255,15 @@ object GoogleDriveMemorySyncService {
     private val _state = MutableStateFlow(GoogleDriveSyncState())
     val state: StateFlow<GoogleDriveSyncState> = _state.asStateFlow()
 
-    /** Emits an `IntentSenderRequest` when Google needs the user to tap "Allow" once. */
+    /** Emits the clean Google OAuth 2.0 browser URL (rclone-style single Continue screen). */
+    private val _pendingBrowserAuthUrl = MutableStateFlow<String?>(null)
+    val pendingBrowserAuthUrl: StateFlow<String?> = _pendingBrowserAuthUrl.asStateFlow()
+
+    fun consumePendingBrowserAuthUrl() {
+        _pendingBrowserAuthUrl.value = null
+    }
+
+    /** Emits an `IntentSenderRequest` when Play Services backup needs user consent once. */
     private val _pendingAuthIntentSender = MutableStateFlow<IntentSenderRequest?>(null)
     val pendingAuthIntentSender: StateFlow<IntentSenderRequest?> = _pendingAuthIntentSender.asStateFlow()
 
@@ -301,6 +318,10 @@ object GoogleDriveMemorySyncService {
         val connected = p.getBoolean(KEY_CONNECTED, false)
         val email = p.getString(KEY_LINKED_EMAIL, "").orEmpty()
         val counts = computeCounts(appCtx)
+        val hasRefresh = GoogleDriveOAuth2PkceManager.hasRefreshToken(appCtx)
+        val activeMethod = GoogleDriveOAuth2PkceManager.getActiveAuthMethod(appCtx)
+        val fullScope = GoogleDriveOAuth2PkceManager.isFullDriveScopeEnabled(appCtx)
+        val customClientId = GoogleDriveOAuth2PkceManager.getCustomClientId(appCtx)
         _state.update {
             it.copy(
                 isConnected = connected,
@@ -317,6 +338,11 @@ object GoogleDriveMemorySyncService {
                 backedUpScreenshotsAndFilesCount = p.getInt(KEY_FILE_COUNT, 0),
                 backedUpZipPackagesCount = p.getInt(KEY_ZIP_COUNT, 0),
                 pendingUploadsCount = counts.pending,
+                authMethodLabel = if (activeMethod != "NONE") activeMethod else if (hasRefresh) "BROWSER_OAUTH2" else if (connected) "PLAY_SERVICES" else "NONE",
+                hasPermanentRefreshToken = hasRefresh,
+                fullDriveScopeEnabled = fullScope,
+                hasCustomOAuthClient = customClientId.isNotBlank(),
+                customOAuthClientIdPreview = previewClientId(customClientId),
                 appSha1 = it.appSha1.ifBlank { computeSigningSha1(appCtx) },
                 appPackageName = appCtx.packageName,
                 lastSyncStatusBn = if (!firstTime) {
@@ -324,7 +350,7 @@ object GoogleDriveMemorySyncService {
                 } else if (connected) {
                     "☁️ অটো-কানেক্টেড ($email) — স্থায়ী ড্রাইভ সিঙ্ক সচল..."
                 } else {
-                    "☁️ এক-ট্যাপে কানেক্ট করুন — একবার Allow দিলেই স্থায়ী অটো-লগইন চালু থাকবে"
+                    "☁️ এক-ট্যাপে কানেক্ট করুন — ব্রাউজার OAuth2 (rclone স্টাইল) বা Play Services অটো-লগইন"
                 }
             )
         }
@@ -336,8 +362,7 @@ object GoogleDriveMemorySyncService {
                 if (connected) {
                     syncAllAppDataToDriveNow(appCtx, speakResult = false)
                 } else {
-                    // Silent auto-login check: if Google Play Services already holds a previously granted Drive consent,
-                    // auto-connect permanently in the background without popping any UI!
+                    // Silent auto-login check: first try encrypted Browser OAuth2 refresh_token, then Play Services.
                     trySilentAutoReconnectOnLaunch(appCtx)
                 }
             }
@@ -345,18 +370,43 @@ object GoogleDriveMemorySyncService {
     }
 
     private suspend fun trySilentAutoReconnectOnLaunch(ctx: Context) {
+        // 1. Primary: Encrypted Browser OAuth2 offline refresh_token
+        if (GoogleDriveOAuth2PkceManager.hasRefreshToken(ctx)) {
+            when (val res = GoogleDriveOAuth2PkceManager.refreshAccessTokenSilently(ctx)) {
+                is GoogleDriveOAuth2PkceManager.RefreshResult.Success -> {
+                    completeConnection(
+                        ctx = ctx,
+                        token = res.accessToken,
+                        onStatusSpoken = {},
+                        speakOnSuccess = false,
+                        authMethod = "BROWSER_OAUTH2",
+                        expiresInSec = res.expiresInSec
+                    )
+                    return
+                }
+                is GoogleDriveOAuth2PkceManager.RefreshResult.TransientOffline -> return
+                else -> Unit
+            }
+        }
+        // 2. Backup: Google Play Services silent authorization
         val acc = savedAccount(ctx)
         val out = authorize(ctx)
         if (out is AuthOutcome.Token) {
-            completeConnection(ctx, out.token, onStatusSpoken = {}, speakOnSuccess = false)
+            completeConnection(ctx, out.token, onStatusSpoken = {}, speakOnSuccess = false, authMethod = "PLAY_SERVICES")
             return
         }
         if (acc != null) {
             val fallbackTok = trySilentGoogleAuthUtilToken(ctx, acc)
             if (!fallbackTok.isNullOrBlank()) {
-                completeConnection(ctx, fallbackTok, onStatusSpoken = {}, speakOnSuccess = false)
+                completeConnection(ctx, fallbackTok, onStatusSpoken = {}, speakOnSuccess = false, authMethod = "PLAY_SERVICES")
             }
         }
+    }
+
+    private fun previewClientId(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.length <= 22) return trimmed
+        return "${trimmed.take(12)}…${trimmed.takeLast(10)}"
     }
 
     private fun startPeriodicLoop() {
@@ -393,8 +443,9 @@ object GoogleDriveMemorySyncService {
 
     private suspend fun authorize(ctx: Context): AuthOutcome = suspendCancellableCoroutine { cont ->
         try {
+            val requestedScope = GoogleDriveOAuth2PkceManager.getRequestedDriveScope(ctx)
             val builder = AuthorizationRequest.builder()
-                .setRequestedScopes(listOf(Scope(DriveScopes.DRIVE_FILE)))
+                .setRequestedScopes(listOf(Scope(requestedScope)))
             savedAccount(ctx)?.let { builder.setAccount(it) }
             Identity.getAuthorizationClient(ctx).authorize(builder.build())
                 .addOnSuccessListener { res ->
@@ -415,24 +466,28 @@ object GoogleDriveMemorySyncService {
         }
     }
 
-    private fun cacheToken(token: String) {
+    private fun cacheToken(token: String, expiresInSec: Long = TOKEN_LIFETIME_MS / 1000L) {
         cachedToken = token
-        cachedTokenExpiryMs = System.currentTimeMillis() + TOKEN_LIFETIME_MS
+        val safeLifetimeMs = (expiresInSec - 300L).coerceIn(300L, 3300L) * 1000L
+        cachedTokenExpiryMs = System.currentTimeMillis() + safeLifetimeMs
     }
 
     private suspend fun trySilentGoogleAuthUtilToken(ctx: Context, account: Account): String? =
         withContext(Dispatchers.IO) {
             try {
-                GoogleAuthUtil.getToken(ctx, account, "oauth2:${DriveScopes.DRIVE_FILE}")
+                val requestedScope = GoogleDriveOAuth2PkceManager.getRequestedDriveScope(ctx)
+                GoogleAuthUtil.getToken(ctx, account, "oauth2:$requestedScope")
             } catch (_: Exception) {
                 null
             }
         }
 
     /**
-     * ALWAYS returns a fresh-enough OAuth token (cached for 45 min, silently renewed afterwards).
-     * Uses dual-layer silent refresh (AuthorizationClient + GoogleAuthUtil fallback) and never falsely
-     * forces a user reconnect on temporary network drops.
+     * ALWAYS returns a fresh-enough OAuth token (cached for ~45 min, silently renewed afterwards).
+     * Dual-Engine priority:
+     * 1. Primary: Browser OAuth 2.0 PKCE encrypted offline `refresh_token` auto-renewal.
+     * 2. Backup: Google Play Services (`Identity.getAuthorizationClient` + silent `GoogleAuthUtil`).
+     * Never falsely forces a user reconnect on temporary network drops.
      */
     private suspend fun getAccessToken(ctx: Context, forceRefresh: Boolean = false): String? =
         tokenMutex.withLock {
@@ -443,12 +498,50 @@ object GoogleDriveMemorySyncService {
             if (forceRefresh && cachedToken.isNotBlank()) {
                 val old = cachedToken
                 cachedToken = ""
-                withContext(Dispatchers.IO) { runCatching { GoogleAuthUtil.clearToken(ctx, old) } }
+                if (GoogleDriveOAuth2PkceManager.getActiveAuthMethod(ctx) == "PLAY_SERVICES") {
+                    withContext(Dispatchers.IO) { runCatching { GoogleAuthUtil.clearToken(ctx, old) } }
+                }
             }
             val wasConnected = prefs(ctx).getBoolean(KEY_CONNECTED, false)
             if (!wasConnected && cachedToken.isBlank() && !authInProgress) {
                 return@withLock null
             }
+
+            // 1. Primary Engine: Encrypted Browser OAuth2 offline refresh_token
+            if (GoogleDriveOAuth2PkceManager.hasRefreshToken(ctx)) {
+                when (val refreshed = GoogleDriveOAuth2PkceManager.refreshAccessTokenSilently(ctx)) {
+                    is GoogleDriveOAuth2PkceManager.RefreshResult.Success -> {
+                        cacheToken(refreshed.accessToken, refreshed.expiresInSec)
+                        _state.update {
+                            it.copy(
+                                needsReconnect = false,
+                                isTransientlyOffline = false,
+                                lastErrorBn = "",
+                                authMethodLabel = "BROWSER_OAUTH2",
+                                hasPermanentRefreshToken = true
+                            )
+                        }
+                        return@withLock refreshed.accessToken
+                    }
+                    is GoogleDriveOAuth2PkceManager.RefreshResult.TransientOffline -> {
+                        _state.update {
+                            it.copy(
+                                isSyncing = false,
+                                isTransientlyOffline = true,
+                                lastSyncStatusBn = "📡 ইন্টারনেট দুর্বল/অফলাইন — নেট ফিরে এলে OAuth2 অটো-সিঙ্ক হবে (লগইন সুরক্ষিত)"
+                            )
+                        }
+                        return@withLock null
+                    }
+                    is GoogleDriveOAuth2PkceManager.RefreshResult.Revoked -> {
+                        _state.update { it.copy(hasPermanentRefreshToken = false) }
+                        // Fall through to Play Services backup before marking needsReconnect
+                    }
+                    GoogleDriveOAuth2PkceManager.RefreshResult.NoRefreshToken -> Unit
+                }
+            }
+
+            // 2. Backup Engine: Google Play Services silent authorization
             val account = savedAccount(ctx)
             when (val out = authorize(ctx)) {
                 is AuthOutcome.Token -> {
@@ -457,7 +550,6 @@ object GoogleDriveMemorySyncService {
                     out.token
                 }
                 is AuthOutcome.NeedsConsent -> {
-                    // Before asking the user to re-approve, try silent token retrieval for the already-linked account
                     val silentFallback = if (account != null) trySilentGoogleAuthUtilToken(ctx, account) else null
                     if (!silentFallback.isNullOrBlank()) {
                         cacheToken(silentFallback)
@@ -469,14 +561,12 @@ object GoogleDriveMemorySyncService {
                     }
                 }
                 is AuthOutcome.Failed -> {
-                    // Try silent fallback first on transient API failures
                     val silentFallback = if (account != null) trySilentGoogleAuthUtilToken(ctx, account) else null
                     if (!silentFallback.isNullOrBlank()) {
                         cacheToken(silentFallback)
                         _state.update { it.copy(needsReconnect = false, isTransientlyOffline = false, lastErrorBn = "") }
                         silentFallback
                     } else if (out.code == 7 || out.code == 12502 || out.message.contains("network", ignoreCase = true)) {
-                        // Transient network issue — keep connection intact and auto-retry when internet returns!
                         _state.update {
                             it.copy(
                                 isSyncing = false,
@@ -512,7 +602,10 @@ object GoogleDriveMemorySyncService {
         _state.update { it.copy(lastErrorBn = reasonBn) }
     }
 
-    /** Unified 1-Tap Connect button. Triggers Google's single native authorization sheet once; afterwards auto-renews permanently. */
+    /**
+     * Unified 1-Tap Connect entry point.
+     * Uses rclone-style Browser OAuth 2.0 + PKCE (S256) as Primary, with seamless Play Services automatic fallback.
+     */
     fun startDirectDriveAuthorization(
         context: Context,
         onStatusSpoken: (String) -> Unit = {}
@@ -524,24 +617,213 @@ object GoogleDriveMemorySyncService {
             triggerFullSyncFromUi(appCtx, onStatusSpoken)
             return
         }
+        // Fast silent path if we already hold a Keystore-encrypted permanent refresh_token
+        if (GoogleDriveOAuth2PkceManager.hasRefreshToken(appCtx)) {
+            authInProgress = true
+            _state.update {
+                it.copy(
+                    isSyncing = true,
+                    isTransientlyOffline = false,
+                    lastErrorBn = "",
+                    lastSyncStatusBn = "🔐 সংরক্ষিত OAuth2 Refresh Token দিয়ে অটো-কানেক্ট হচ্ছে..."
+                )
+            }
+            scope.launch {
+                when (val refreshed = GoogleDriveOAuth2PkceManager.refreshAccessTokenSilently(appCtx)) {
+                    is GoogleDriveOAuth2PkceManager.RefreshResult.Success -> {
+                        completeConnection(
+                            ctx = appCtx,
+                            token = refreshed.accessToken,
+                            onStatusSpoken = onStatusSpoken,
+                            speakOnSuccess = true,
+                            authMethod = "BROWSER_OAUTH2",
+                            expiresInSec = refreshed.expiresInSec
+                        )
+                    }
+                    is GoogleDriveOAuth2PkceManager.RefreshResult.TransientOffline -> {
+                        authInProgress = false
+                        _state.update {
+                            it.copy(
+                                isSyncing = false,
+                                isTransientlyOffline = true,
+                                lastSyncStatusBn = "📡 ইন্টারনেট নেই — নেট চালু করে আবার চেষ্টা করুন।"
+                            )
+                        }
+                    }
+                    else -> {
+                        startBrowserOAuth2Authorization(appCtx, onStatusSpoken)
+                    }
+                }
+            }
+            return
+        }
+
+        // Primary flow: Clean rclone-style Browser OAuth 2.0 PKCE screen
+        startBrowserOAuth2Authorization(appCtx, onStatusSpoken)
+    }
+
+    /**
+     * Primary Engine: Launches Google's clean Browser OAuth 2.0 + PKCE (`S256`) consent screen (exact rclone style).
+     * Tapping Continue returns directly to Archer AI and starts syncing `/AI_OS_Memory` automatically.
+     */
+    fun startBrowserOAuth2Authorization(
+        context: Context,
+        onStatusSpoken: (String) -> Unit = {}
+    ) {
+        val appCtx = context.applicationContext
+        init(appCtx)
+        authInProgress = true
+        val savedEmail = prefs(appCtx).getString(KEY_LINKED_EMAIL, "").orEmpty()
+        _state.update {
+            it.copy(
+                isSyncing = true,
+                isTransientlyOffline = false,
+                lastErrorBn = "",
+                lastSyncStatusBn = "🌐 ব্রাউজারে Google-এর 'Continue' চাপুন — সাথে সাথে Archer AI-তে ফিরে অটো-সিঙ্ক শুরু হবে..."
+            )
+        }
+        try {
+            val launchSpec = GoogleDriveOAuth2PkceManager.prepareBrowserAuthLaunch(
+                ctx = appCtx,
+                loginHintEmail = savedEmail,
+                onLoopbackTokenResult = { res ->
+                    scope.launch {
+                        handleBrowserTokenResult(appCtx, res, onStatusSpoken)
+                    }
+                }
+            )
+            _pendingBrowserAuthUrl.value = launchSpec.authUrl
+        } catch (e: Exception) {
+            // If loopback/browser prep fails, immediately fall back to Play Services seamlessly
+            startPlayServicesDriveAuthorization(appCtx, onStatusSpoken)
+        }
+    }
+
+    /**
+     * Handles the deep-link callback received by MainActivity (`onCreate` / `onNewIntent`) when Google redirects back.
+     */
+    fun handleOAuthBrowserRedirectUri(
+        context: Context,
+        uri: Uri,
+        onStatusSpoken: (String) -> Unit = {}
+    ) {
+        if (!GoogleDriveOAuth2PkceManager.isExpectedOAuthCallbackUri(uri)) return
+        val appCtx = context.applicationContext
+        init(appCtx)
+        if (uri.scheme.equals("archerai", ignoreCase = true)) {
+            // Loopback callback already finished or is finishing token exchange in the background.
+            return
+        }
+        authInProgress = true
+        _state.update {
+            it.copy(
+                isSyncing = true,
+                lastErrorBn = "",
+                lastSyncStatusBn = "🔐 Google থেকে টোকেন যাচাই করে স্থায়ী লগইন সেট করা হচ্ছে..."
+            )
+        }
+        scope.launch {
+            val result = GoogleDriveOAuth2PkceManager.handleDeepLinkRedirect(appCtx, uri)
+            handleBrowserTokenResult(appCtx, result, onStatusSpoken)
+        }
+    }
+
+    private suspend fun handleBrowserTokenResult(
+        ctx: Context,
+        result: GoogleDriveOAuth2PkceManager.TokenExchangeResult,
+        onStatusSpoken: (String) -> Unit
+    ) {
+        when (result) {
+            is GoogleDriveOAuth2PkceManager.TokenExchangeResult.Success -> {
+                completeConnection(
+                    ctx = ctx,
+                    token = result.accessToken,
+                    onStatusSpoken = onStatusSpoken,
+                    speakOnSuccess = true,
+                    authMethod = "BROWSER_OAUTH2",
+                    expiresInSec = result.expiresInSec
+                )
+            }
+            is GoogleDriveOAuth2PkceManager.TokenExchangeResult.ConfigFallbackNeeded -> {
+                // Automatic seamless backup fallback to Google Play Services if custom URI scheme isn't enabled on GCP client
+                _state.update {
+                    it.copy(
+                        isSyncing = true,
+                        lastErrorBn = "",
+                        lastSyncStatusBn = "🛡️ ব্রাউজার রিডাইরেক্টের বদলে Google Play Services ব্যাকআপ চালু হচ্ছে..."
+                    )
+                }
+                startPlayServicesDriveAuthorization(ctx, onStatusSpoken)
+            }
+            is GoogleDriveOAuth2PkceManager.TokenExchangeResult.NetworkError -> {
+                authInProgress = false
+                _state.update {
+                    it.copy(
+                        isSyncing = false,
+                        isTransientlyOffline = true,
+                        lastErrorBn = "ইন্টারনেট সংযোগ বিচ্ছিন্ন: ${result.message.take(120)}",
+                        lastSyncStatusBn = "📡 ইন্টারনেট সমস্যা — নেট চেক করে আবার ☁️ Connect চাপুন।"
+                    )
+                }
+            }
+            is GoogleDriveOAuth2PkceManager.TokenExchangeResult.Failure -> {
+                if (result.errorCode == "loopback_bounce_handled") return
+                authInProgress = false
+                val friendly = result.message.ifBlank { "Google ব্রাউজার অথেনটিকেশন সম্পন্ন হয়নি (${result.errorCode})।" }
+                _state.update {
+                    it.copy(
+                        isSyncing = false,
+                        lastErrorBn = if (result.errorCode == "access_denied") "" else friendly,
+                        lastSyncStatusBn = if (result.errorCode == "access_denied") {
+                            "☁️ আপনি Google Drive অনুমতি বাতিল করেছেন।"
+                        } else {
+                            "❌ $friendly"
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Backup Engine: Google Play Services native AuthorizationClient (`Identity.getAuthorizationClient()`).
+     * Can be triggered directly from Drive Settings or automatically as fallback if Browser OAuth fails.
+     */
+    fun startPlayServicesDriveAuthorization(
+        context: Context,
+        onStatusSpoken: (String) -> Unit = {}
+    ) {
+        val appCtx = context.applicationContext
+        init(appCtx)
         authInProgress = true
         _state.update {
             it.copy(
                 isSyncing = true,
                 isTransientlyOffline = false,
                 lastErrorBn = "",
-                lastSyncStatusBn = "☁️ Google অ্যাকাউন্ট সরাসরি যাচাই হচ্ছে..."
+                lastSyncStatusBn = "🛡️ Google Play Services ব্যাকআপ দিয়ে অ্যাকাউন্ট যাচাই হচ্ছে..."
             )
         }
         scope.launch {
-            // Fast silent path if saved account already has valid silent token
             val existingAcc = savedAccount(appCtx)
             when (val out = authorize(appCtx)) {
-                is AuthOutcome.Token -> completeConnection(appCtx, out.token, onStatusSpoken, speakOnSuccess = true)
+                is AuthOutcome.Token -> completeConnection(
+                    ctx = appCtx,
+                    token = out.token,
+                    onStatusSpoken = onStatusSpoken,
+                    speakOnSuccess = true,
+                    authMethod = "PLAY_SERVICES"
+                )
                 is AuthOutcome.NeedsConsent -> {
                     val silentTok = if (existingAcc != null) trySilentGoogleAuthUtilToken(appCtx, existingAcc) else null
                     if (!silentTok.isNullOrBlank()) {
-                        completeConnection(appCtx, silentTok, onStatusSpoken, speakOnSuccess = true)
+                        completeConnection(
+                            ctx = appCtx,
+                            token = silentTok,
+                            onStatusSpoken = onStatusSpoken,
+                            speakOnSuccess = true,
+                            authMethod = "PLAY_SERVICES"
+                        )
                     } else {
                         _state.update {
                             it.copy(
@@ -575,7 +857,7 @@ object GoogleDriveMemorySyncService {
                 val res = Identity.getAuthorizationClient(appCtx).getAuthorizationResultFromIntent(data)
                 val tok = res.accessToken
                 if (!tok.isNullOrBlank()) {
-                    completeConnection(appCtx, tok, onStatusSpoken)
+                    completeConnection(appCtx, tok, onStatusSpoken, speakOnSuccess = true, authMethod = "PLAY_SERVICES")
                 } else {
                     failConnection(appCtx, -2, "Google খালি টোকেন দিয়েছে")
                 }
@@ -584,6 +866,52 @@ object GoogleDriveMemorySyncService {
             } catch (e: Exception) {
                 failConnection(appCtx, -3, e.message.orEmpty())
             }
+        }
+    }
+
+    /** Updates Drive access scope (`drive.file` default vs full `drive` rclone mode). */
+    fun setFullDriveScopeEnabled(context: Context, enabled: Boolean) {
+        val appCtx = context.applicationContext
+        GoogleDriveOAuth2PkceManager.setFullDriveScopeEnabled(appCtx, enabled)
+        _state.update {
+            it.copy(
+                fullDriveScopeEnabled = enabled,
+                lastSyncStatusBn = if (enabled) {
+                    "🔓 পুরো Google Drive এক্সেস (rclone মোড) চালু — নতুন অনুমতি নিতে ☁️ Connect চাপুন"
+                } else {
+                    "🔒 স্মার্ট ড্রাইভ মোড (drive.file — পুরো স্টোরেজ কোটা) চালু"
+                }
+            )
+        }
+    }
+
+    /** Saves an optional user-provided Desktop OAuth Client ID (enables exact rclone `127.0.0.1` loopback mode). */
+    fun saveCustomOAuthClientConfig(context: Context, clientId: String, clientSecret: String = "") {
+        val appCtx = context.applicationContext
+        GoogleDriveOAuth2PkceManager.saveCustomOAuthClient(appCtx, clientId, clientSecret)
+        val savedId = GoogleDriveOAuth2PkceManager.getCustomClientId(appCtx)
+        _state.update {
+            it.copy(
+                hasCustomOAuthClient = savedId.isNotBlank(),
+                customOAuthClientIdPreview = previewClientId(savedId),
+                lastSyncStatusBn = if (savedId.isNotBlank()) {
+                    "✅ কাস্টম OAuth Client সেভ হয়েছে (127.0.0.1 লুপব্যাক মোড প্রস্তুত)"
+                } else {
+                    "ℹ️ কাস্টম OAuth Client মুছে ফেলা হয়েছে — বিল্ট-ইন OAuth2 চালু"
+                }
+            )
+        }
+    }
+
+    fun clearCustomOAuthClientConfig(context: Context) {
+        val appCtx = context.applicationContext
+        GoogleDriveOAuth2PkceManager.clearCustomOAuthClient(appCtx)
+        _state.update {
+            it.copy(
+                hasCustomOAuthClient = false,
+                customOAuthClientIdPreview = "",
+                lastSyncStatusBn = "ℹ️ বিল্ট-ইন Browser OAuth2 মোডে ফিরে এসেছে"
+            )
         }
     }
 
@@ -605,12 +933,13 @@ object GoogleDriveMemorySyncService {
         if (!picked.contains("@")) return
         val oldEmail = prefs(appCtx).getString(KEY_LINKED_EMAIL, "").orEmpty()
         if (!picked.equals(oldEmail, ignoreCase = true)) {
+            GoogleDriveOAuth2PkceManager.revokeAndClearAllTokensAsync(appCtx)
             resetLocalConnectionState(appCtx)
             _state.update { it.copy(isConnected = false, isCloudApiVerified = false, needsReconnect = false, driveFolderId = "") }
         }
         prefs(appCtx).edit().putString(KEY_LINKED_EMAIL, picked).apply()
         authInProgress = true
-        startDirectDriveAuthorization(appCtx, onStatusSpoken)
+        startBrowserOAuth2Authorization(appCtx, onStatusSpoken)
     }
 
     @Suppress("DEPRECATION")
@@ -631,10 +960,13 @@ object GoogleDriveMemorySyncService {
         ctx: Context,
         token: String,
         onStatusSpoken: (String) -> Unit,
-        speakOnSuccess: Boolean = true
+        speakOnSuccess: Boolean = true,
+        authMethod: String = "BROWSER_OAUTH2",
+        expiresInSec: Long = TOKEN_LIFETIME_MS / 1000L
     ) {
-        cacheToken(token)
+        cacheToken(token, expiresInSec)
         authInProgress = true
+        GoogleDriveOAuth2PkceManager.setActiveAuthMethod(ctx, authMethod)
         val ok = verifyAboutAndStoreIdentity(ctx)
         if (!ok) {
             authInProgress = false
@@ -643,17 +975,21 @@ object GoogleDriveMemorySyncService {
         }
         prefs(ctx).edit().putBoolean(KEY_CONNECTED, true).apply()
         authInProgress = false
+        val hasRefresh = GoogleDriveOAuth2PkceManager.hasRefreshToken(ctx)
+        val badge = if (authMethod == "BROWSER_OAUTH2") "Browser OAuth2" else "Play Services"
         _state.update {
             it.copy(
                 isConnected = true,
                 needsReconnect = false,
                 isTransientlyOffline = false,
+                authMethodLabel = authMethod,
+                hasPermanentRefreshToken = hasRefresh,
                 lastErrorBn = "",
-                lastSyncStatusBn = "✅ স্থায়ী অটো-কানেক্টেড (${it.linkedEmail}) — ব্রেইন সিঙ্ক হচ্ছে..."
+                lastSyncStatusBn = "✅ স্থায়ী অটো-কানেক্টেড (${it.linkedEmail} • $badge) — ব্রেইন সিঙ্ক হচ্ছে..."
             )
         }
         if (speakOnSuccess) {
-            onStatusSpoken("জি স্যার, Google Drive স্থায়ীভাবে কানেক্ট হয়ে গেছে—এখন থেকে আর আলাদা অনুমতি লাগবে না, সব ডাটা নিজে নিজে সিঙ্ক হবে।")
+            onStatusSpoken("জি স্যার, Google Drive স্থায়ীভাবে কানেক্ট হয়ে গেছে—এখন থেকে সব মেমোরি ও ফাইল অটোমেটিক সিঙ্ক হবে।")
         }
         syncAllAppDataToDriveNow(ctx, speakResult = false, onStatusSpoken = onStatusSpoken)
     }
@@ -676,11 +1012,16 @@ object GoogleDriveMemorySyncService {
         if (old.isNotBlank()) {
             scope.launch { runCatching { GoogleAuthUtil.clearToken(appCtx, old) } }
         }
+        GoogleDriveOAuth2PkceManager.revokeAndClearAllTokensAsync(appCtx)
         resetLocalConnectionState(appCtx)
+        val customClientId = GoogleDriveOAuth2PkceManager.getCustomClientId(appCtx)
         _state.value = GoogleDriveSyncState(
             appSha1 = computeSigningSha1(appCtx),
             appPackageName = appCtx.packageName,
-            zeroPhoneStorageImpactMode = prefs(appCtx).getBoolean(KEY_ZERO_STORAGE_MODE, true)
+            zeroPhoneStorageImpactMode = prefs(appCtx).getBoolean(KEY_ZERO_STORAGE_MODE, true),
+            fullDriveScopeEnabled = GoogleDriveOAuth2PkceManager.isFullDriveScopeEnabled(appCtx),
+            hasCustomOAuthClient = customClientId.isNotBlank(),
+            customOAuthClientIdPreview = previewClientId(customClientId)
         )
     }
 
@@ -734,7 +1075,7 @@ object GoogleDriveMemorySyncService {
     }.getOrDefault("")
 
     private fun sha1Matches(sha1: String): Boolean =
-        sha1.replace(":", "").lowercase(Locale.US) == EXPECTED_CERT_SHA1
+        sha1.replace(":", "").lowercase(Locale.US) in EXPECTED_CERT_SHA1S
 
     private fun describeAuthFailure(ctx: Context, code: Int, msg: String): String {
         val sha1 = _state.value.appSha1.ifBlank { computeSigningSha1(ctx) }
@@ -746,11 +1087,12 @@ object GoogleDriveMemorySyncService {
                     ""
                 }
                 "Google এই অ্যাপকে অনুমতি দেয়নি (DEVELOPER_ERROR $code).$mismatch " +
-                    "কারণ: Google Cloud-এ APK-র SHA-1 রেজিস্টার নেই, অথবা OAuth consent screen-এ আপনার Gmail 'Test user' হিসেবে যোগ করা নেই।"
+                    "কারণ: Google Cloud-এ APK-র SHA-1 রেজিস্টার নেই, অথবা OAuth consent screen-এ আপনার Gmail 'Test user' হিসেবে যোগ করা নেই। " +
+                    "বিকল্প হিসেবে নিচে কাস্টম Desktop OAuth Client ID (rclone লুপব্যাক মোড) বসিয়ে সরাসরি ব্রাউজারে কানেক্ট করতে পারবেন।"
             }
             16, 12501 -> "আপনি অনুমতি বাতিল করেছেন।"
             7, 12502 -> "ইন্টারনেট নেই বা খুব দুর্বল ($code)।"
-            17 -> "এই ফোনে Google Play Services আপডেট/চালু নেই ($code)।"
+            17 -> "এই ফোনে Google Play Services আপডেট/চালু নেই ($code) — ব্রাউজার OAuth2 ব্যবহার করুন।"
             -1, -2, -3, -4 -> "Google অনুমতি প্রক্রিয়া ব্যর্থ ($code): ${msg.take(140)}"
             else -> "Google ত্রুটি কোড $code: ${msg.take(140)}"
         }
@@ -759,25 +1101,35 @@ object GoogleDriveMemorySyncService {
     /** Full Bangla checklist shown by the ℹ️ button. */
     fun buildSetupDiagnosticBn(context: Context): String {
         val appCtx = context.applicationContext
-        val sha1 = _state.value.appSha1.ifBlank { computeSigningSha1(appCtx) }
+        val st = _state.value
+        val sha1 = st.appSha1.ifBlank { computeSigningSha1(appCtx) }
         val matches = sha1.isNotBlank() && sha1Matches(sha1)
+        val scopeLabel = if (st.fullDriveScopeEnabled) "Full Drive (rclone মোড)" else "Drive File (স্মার্ট ফুল কোটা)"
+        val engineLabel = when (st.authMethodLabel) {
+            "BROWSER_OAUTH2" -> "Browser OAuth2 PKCE + Encrypted Refresh ✓"
+            "PLAY_SERVICES" -> "Google Play Services Backup ✓"
+            else -> "Browser OAuth2 (Primary) + Play Services (Backup)"
+        }
         return buildString {
+            appendLine("🔐 অথ ইঞ্জিন: $engineLabel")
+            appendLine("📂 স্কোপ: $scopeLabel")
+            if (st.driveQuotaSummary.isNotBlank()) {
+                appendLine("💾 ড্রাইভ স্টোরেজ: ${st.driveQuotaSummary}")
+            }
+            if (st.hasCustomOAuthClient) {
+                appendLine("⚡ লুপব্যাক ক্লায়েন্ট: ${st.customOAuthClientIdPreview} (127.0.0.1)")
+            }
             appendLine("📦 প্যাকেজ: ${appCtx.packageName}")
-            appendLine("🔑 এই APK-র SHA-1: ${sha1.ifBlank { "পড়া যায়নি" }}")
-            appendLine("✅ Cloud-এ রেজিস্টার করা SHA-1: ${EXPECTED_CERT_SHA1.chunked(2).joinToString(":").uppercase(Locale.US)}")
-            appendLine(if (matches) "✔ দুটো মিলেছে।" else "❌ দুটো মেলেনি — Google লগইন এ কারণেই ব্যর্থ হয়।")
-            val err = _state.value.lastErrorBn
+            appendLine("🔑 APK SHA-1: ${sha1.ifBlank { "পড়া যায়নি" }} ${if (matches) "✔" else "⚠️"}")
+            val err = st.lastErrorBn
             if (err.isNotBlank()) {
                 appendLine()
                 appendLine("সর্বশেষ ত্রুটি: $err")
             }
             appendLine()
-            appendLine("সমাধানের ধাপ (একবারই করতে হবে):")
-            appendLine("১) console.cloud.google.com → আপনার প্রজেক্ট → APIs & Services → Library → 'Google Drive API' → Enable।")
-            appendLine("২) Credentials → Android OAuth client (package ${appCtx.packageName}) → উপরের 'এই APK-র SHA-1' যোগ করুন।")
-            appendLine("৩) OAuth consent screen যদি Testing মোডে থাকে → Test users-এ আপনার Gmail যোগ করুন।")
-            appendLine("৪) GitHub Actions দিয়ে APK বানালে একই keystore ব্যবহার করুন (repo-তে debug.keystore.base64) — নইলে প্রতি বিল্ডে SHA-1 বদলে যায়।")
-            append("৫) এরপর অ্যাপে ☁️ Connect চাপুন।")
+            appendLine("ব্রাউজার OAuth2 (rclone স্টাইল) টিপস:")
+            appendLine("• বিল্ট-ইন OAuth2-এর জন্য GCP Android Client-এ 'Enable custom URI scheme' চালু থাকলেই এক-ট্যাপে ব্রাউজার থেকে অটো-রিটার্ন হয়।")
+            append("• অথবা নিচে নিজের Desktop OAuth Client ID দিলে rclone-এর মতো 127.0.0.1 লুপব্যাকে যেকোনো ফোনে কাজ করবে।")
         }
     }
 
