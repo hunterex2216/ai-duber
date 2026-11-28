@@ -1629,7 +1629,10 @@ private fun QuickGeminiApiKeyModal(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Default.Key,
@@ -1642,14 +1645,14 @@ private fun QuickGeminiApiKeyModal(
                                 text = "🔑 GEMINI API KEY এখানে বসান",
                                 color = Color.White,
                                 fontWeight = FontWeight.ExtraBold,
-                                fontSize = 14.5.sp,
-                                letterSpacing = 0.6.sp
+                                fontSize = 14.sp,
+                                letterSpacing = 0.4.sp
                             )
                             Text(
                                 text = if (currentKey.isNotBlank()) {
                                     "সক্রিয় কি: ${currentKey.take(10)}... (কাস্টম কি চালু আছে)"
                                 } else {
-                                    "বিল্ট-ইন ক্লাউড AI চালু • চাইলে নিজের AIza... কি বসান"
+                                    "বিল্ট-ইন ক্লাউড AI চালু • চাইলে নিজের AIza... বা AQ... কি বসান"
                                 },
                                 color = CyberCyan,
                                 fontSize = 10.5.sp,
@@ -1669,13 +1672,15 @@ private fun QuickGeminiApiKeyModal(
                             color = Color.White,
                             fontWeight = FontWeight.ExtraBold,
                             fontSize = 11.sp,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                         )
                     }
                 }
 
                 Text(
-                    text = "নিচের বক্সে ট্যাপ করে আপনার Google AI Studio-এর Gemini API Key (AIzaSy...) টাইপ করুন অথবা '📋 ক্লিপবোর্ড থেকে পেস্ট' বাটনে ট্যাপ করুন:",
+                    text = "নিচের বক্সে ট্যাপ করে আপনার Google AI Studio-এর Gemini API Key (AIzaSy... / AQ...) টাইপ করুন অথবা '📋 ক্লিপবোর্ড থেকে পেস্ট' বাটনে ট্যাপ করুন:",
                     color = Color(0xFFD7F7EA),
                     fontSize = 11.5.sp,
                     lineHeight = 16.sp
@@ -1689,7 +1694,7 @@ private fun QuickGeminiApiKeyModal(
                     },
                     label = {
                         Text(
-                            text = "এখানে আপনার Gemini API Key বসান (AIzaSy...)",
+                            text = "এখানে আপনার Gemini API Key বসান (AIzaSy... / AQ...)",
                             color = MatrixGreen,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
@@ -1697,7 +1702,7 @@ private fun QuickGeminiApiKeyModal(
                     },
                     placeholder = {
                         Text(
-                            text = "AIzaSy... (খালি রাখলে বিল্ট-ইন ক্লাউড AI চলবে)",
+                            text = "AIzaSy... বা AQ... (খালি রাখলে বিল্ট-ইন ক্লাউড AI চলবে)",
                             color = Color(0xFF90B8D8),
                             fontSize = 11.sp
                         )

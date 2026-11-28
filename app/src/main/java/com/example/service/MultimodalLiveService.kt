@@ -217,6 +217,21 @@ class MultimodalLiveService(
         pendingTextTurn = textPayload?.takeIf { it.isNotBlank() }
     }
 
+    /**
+     * Speaks the Agent's exact answer/update through the active Multimodal Live API audio stream.
+     * Returns true if delivered to the Live WebSocket, or false so the caller can fall back to TTS.
+     */
+    fun speakAgentMessageViaLiveApi(agentMessage: String): Boolean {
+        val clean = agentMessage.trim()
+        if (clean.isBlank()) return false
+        if (!_state.value.isLiveActive || _state.value.isSpeakerMuted) return false
+        if (!_state.value.isWebSocketConnected || !setupDone || activeWebSocket == null) return false
+
+        val payload = "[AGENT_RESULT_DELIVER_NOW — এই উত্তরটি বসকে এখনই আপনার স্বাভাবিক মানুষের মতো বাংলা ভয়েসে সরাসরি শুনিয়ে দিন। 'এজেন্টকে দিয়ে দিছি' বা 'agent' বলবেন না, নিজেই কাজ করেছেন এমনভাবে বলুন]:\n$clean"
+        sendClientContentTurnOverWs(payload)
+        return true
+    }
+
     fun setMicSensitivityBoost(boost: Float) {
         val clamped = boost.coerceIn(1.0f, 4.0f)
         micSensitivityBoost = clamped
@@ -312,410 +327,48 @@ class MultimodalLiveService(
         })
     }
 
-    private fun uiMemoryDecl() = toolDecl("ui_memory",
-        "Look up where a button/field was seen before in any app (remembered coordinates). Use BEFORE searching around: if found, tap it with phone_action SCREEN_UI_CONTROL target='x,y' extra='TAP_XY'.",
-        listOf("query" to "Label to find, e.g. 'search', 'play', 'send'", "app" to "Optional app name or package"), listOf("query"))
-
-    private fun findAppDecl() = toolDecl("find_app",
-        "Find installed apps by name (returns label + package). Use to check if an app exists before opening it.",
-        listOf("query" to "App name fragment"), listOf("query"))
-
-    private fun installAppDecl() = toolDecl(
-        "install_app",
-        "Install or update any app or game from Google Play Store (e.g. WhatsApp, Free Fire, TikTok, YouTube, CapCut, bKash, Ludo King, Telegram, etc.). Automatically checks Accessibility permission first, opens the app's Play Store page directly, taps the 'Install' / 'Update' button, retries if needed until real download progress starts, and monitors until 100% installed.",
+    private fun runJarvisAgentDecl() = toolDecl(
+        "run_jarvis_agent",
+        "PRIMARY TOOL FOR EVERYTHING: Call this tool for EVERY user question, conversation topic, or task (phone/app control, messaging, calls, screen reading, web search, coding, localhost, bots, MCP, ADB, Google Drive, GitHub, memory, timers, routines, hardware, images, voice settings). NEVER answer factual/task questions or execute tasks without calling this first. Set mode='BACKGROUND' for heavy/multi-step tasks (coding, web app, app install, messaging, Drive, GitHub, bots, ADB, research), 'SYNC' for quick answers/screen reading/timers/settings, or 'AUTO' to auto-decide.",
         listOf(
-            "app_name" to "Clean canonical name of the app or game to install/update (e.g. 'Free Fire', 'WhatsApp', 'TikTok', 'CapCut', 'Ludo King')",
-            "mode" to "Optional 'INSTALL' (default) or 'UPDATE'"
+            "goal" to "Exact user request or question in Bangla or English",
+            "mode" to "Optional: AUTO (default), SYNC, or BACKGROUND"
         ),
-        listOf("app_name")
-    )
-
-    private fun deepThinkDecl() = toolDecl("deep_think",
-        "Ask the most powerful Gemini model (it also sees the current screen) to plan a HARD or multi-step task or to recover when you are stuck/failing. Returns a numbered action plan.",
-        listOf("goal" to "What you are trying to achieve and what went wrong, if anything"), listOf("goal"))
-
-    private fun autonomousAgentDecl() = toolDecl(
-        "autonomous_agent",
-        "BOSS-GATED AUTONOMOUS REACT BRAIN v5.0: Use ONLY when the Boss explicitly orders a multi-step autonomous task such as pulling code from Google Drive or GitHub, inspecting/checking/running code in the built-in Terminal, auto-fixing bugs, checking unread WhatsApp/Telegram/SMS messages & OTPs, running network/system diagnostics, or purging local phone caches into 100% Google Drive-Only storage. Runs autonomously step-by-step and automatically pauses for Boss approval on risky actions.",
-        listOf("goal" to "Exact Boss order in Bangla or English to execute autonomously"),
         listOf("goal")
     )
 
-    private fun agentTerminalDecl() = toolDecl(
-        "agent_terminal",
-        "Run a direct command inside Archer's built-in Agent Terminal (drive ls/cat/write/purge-local, gh repo/ls/cat/commits/issues, msg list/search/otp, code check/run/save, run js/json, net ping/get, sys status/storage) or open the Terminal UI.",
-        listOf("command" to "Exact terminal CLI command (or 'OPEN' to open the built-in Terminal)"),
-        listOf("command")
+    private fun liveSessionControlDecl() = toolDecl(
+        "live_session_control",
+        "Control real-time Live audio/video streams only (MIC_MUTE, MIC_UNMUTE, SPEAKER_MUTE, CAMERA_ON, CAMERA_OFF, SCREEN_SHARE_ON, SCREEN_SHARE_OFF, TOUCH_EFFECT_ON, TOUCH_EFFECT_OFF).",
+        listOf(
+            "feature" to "MIC_MUTE, MIC_UNMUTE, SPEAKER_MUTE, CAMERA_ON, CAMERA_OFF, SCREEN_SHARE_ON, SCREEN_SHARE_OFF, TOUCH_EFFECT_ON, or TOUCH_EFFECT_OFF"
+        ),
+        listOf("feature")
     )
 
-    private fun appsContextBlock(): String = try {
-        "\n\nINSTALLED APPS ON THIS PHONE (you know all of them; open by exact name): " + InstalledAppsIndex.summary(context, 160)
-    } catch (_: Exception) { "" }
-
-    private fun appControlDecl(): JSONObject = JSONObject().apply {
-        put("name", "app_control")
-        put("description", "Switch OmniAgent's own features on/off. Use when the user says things like 'touch effect on/off', 'screen share off', 'mute mic'.")
-        put("parameters", JSONObject().apply {
-            put("type", "OBJECT")
-            put("properties", JSONObject().apply {
-                put("feature", strProp("TOUCH_EFFECT, SCREEN_SHARE, CAMERA, MIC_MUTE or SPEAKER_MUTE"))
-                put("state", strProp("ON or OFF"))
-            })
-            put("required", JSONArray().put("feature").put("state"))
-        })
-    }
-
-    private fun writeCodeDecl(): JSONObject = JSONObject().apply {
-        put("name", "write_code")
-        put("description", "Dedicated Coding Studio (Mini AI IDE): Auto-switches to the Dedicated Coding Studio page and immediately opens the Live Preview tab for HTML/CSS/JS websites so the user can inspect it first! Ask the user if everything looks good; once they confirm ('হ্যাঁ' / 'সেভ করো'), call confirm_pending_save to save 1 single copy to Google Drive (/AI_OS_Memory/Argon4_Code) and Download/archer/.")
-        put("parameters", JSONObject().apply {
-            put("type", "OBJECT")
-            put("properties", JSONObject().apply {
-                put("title", strProp("Short project title"))
-                put("file_name", strProp("Exact file name with extension, e.g. index.html, main.py, script.js, MainActivity.kt, config.json, notes.txt"))
-                put("language", strProp("Language, e.g. HTML, Python, JavaScript, Kotlin, JSON, Text"))
-                put("code", strProp("The complete, runnable source code"))
-            })
-            put("required", JSONArray().put("title").put("file_name").put("code"))
-        })
-    }
-
-    private fun sendGeneratedFileDecl(): JSONObject = toolDecl(
-        "send_generated_file",
-        "Send or share a generated code file or ZIP archive from the 'archer' folder directly to a contact on WhatsApp, Telegram, Email, or Android Share Sheet. Use whenever the user says 'এই ফাইলটা অমুককে পাঠাও' or 'কোড ফাইলটা রাহিমকে হোয়াটসঅ্যাপে সেন্ড করো'.",
-        listOf(
-            "recipient" to "Contact name, phone number, or target app (e.g. 'রাহিম', 'WhatsApp', 'Telegram')",
-            "file_name" to "Optional file name (e.g. 'index.html', 'app.py', or '.zip'). Leave blank to send the latest generated file",
-            "send_as_zip" to "Optional 'true' to send the .zip archive or 'false' to send the code file directly",
-            "caption" to "Optional message caption to include with the file"
-        ),
-        listOf("recipient")
-    )
-
-    private fun workflowPlaybookDecl(): JSONObject = toolDecl(
-        "workflow_playbook",
-        "Recall or save multi-step task workflows in permanent Workflow Memory so repeated or similar tasks execute automatically at millisecond speed.",
-        listOf(
-            "mode" to "Either 'MATCH' (find learned steps for a task) or 'SAVE' (record steps taken for a completed task)",
-            "task_trigger" to "User task phrase or goal (e.g. 'ইউটিউবে কার্টুন চালাও', 'হোয়াটসঅ্যাপে ফাইল পাঠাও')",
-            "target_app" to "Target app or website name",
-            "steps" to "When mode='SAVE', step-by-step actions separated by ' -> '"
-        ),
-        listOf("mode", "task_trigger")
-    )
-
-    private fun proactiveWatchDecl() = toolDecl(
-        "proactive_watch_or_timer",
-        "Set an autonomous background watcher or countdown timer so you can speak to the user on your own when it finishes! Use when the user says 'এটা লোড হচ্ছে শেষ হলে জানাইয়ো' (mode='WATCH_LOADING'), 'ডাউনলোড শেষ হলে বলো' (mode='WATCH_DOWNLOAD'), or '১০ মিনিট পরে আমাকে জানাইয়ো' (mode='TIMER', seconds='600').",
-        listOf(
-            "mode" to "One of: TIMER, WATCH_LOADING, WATCH_DOWNLOAD",
-            "seconds" to "Countdown seconds if mode is TIMER (e.g. '600' for 10 minutes, '60' for 1 minute)",
-            "label" to "What to remind or notify the user about in Bengali/English"
-        ),
-        listOf("mode", "label")
-    )
-
-    private fun switchPersonalityDecl() = toolDecl(
-        "switch_personality",
-        "Change your active personality mode when the user asks to change personality/mood/style (e.g. Jarvis Boss, Gemini Female Assistant, Caring Lady, Smart Lady Secretary, Desi Friend, Executive Pro, Witty, Cyber Sentinel, Tech Guru, or Custom).",
-        listOf(
-            "personality" to "One of: CORE_JARVIS_BOSS, GEMINI_FEMALE_ASSISTANT, CARING_LADY_COMPANION, SMART_LADY_SECRETARY, DESI_BONDHU, EXECUTIVE_PRO, WITTY_HUMOROUS, TACTICAL_SENTINEL, CODING_TECH_GURU, CUSTOM",
-            "custom_rule" to "Optional custom personality description if personality is CUSTOM"
-        ),
-        listOf("personality")
-    )
-
-    private fun switchVoiceOrMicPowerDecl() = toolDecl(
-        "switch_voice_or_mic_power",
-        "Change your spoken voice (natural human Female voices = Aoede, Kore; natural human Male voices = Charon, Puck, Fenrir, Orus, Iapetus, Schedar), adjust microphone listening sensitivity power, or switch audio routing.",
-        listOf(
-            "voice" to "Optional voice name or ID: Female voices = Aoede, Kore, Leda, Zephyr, Callirrhoe, Autonoe, Despina, Erinome, Laomedeia, Vindemiatrix; Natural Male voices = Charon, Puck, Fenrir, Orus, Iapetus, Schedar",
-            "mic_boost" to "Optional mic listening power multiplier from '1.0' to '4.0' (e.g. '3.2' or '4.0' when user says শোনার পাওয়ার বাড়াও)",
-            "audio_route" to "Optional audio routing target: AUTO_SMART, PRIMARY_SPEAKER, BLUETOOTH_HEADSET, WIRED_HEADSET, or EARPIECE_PRIVATE"
-        ),
+    private fun stopAllTasksDecl() = toolDecl(
+        "stop_all_tasks",
+        "Immediately stop all running background tasks, timers, and screen automation macros when the user says stop / থামো / সব বন্ধ করো.",
+        emptyList(),
         emptyList()
     )
 
     private fun powerOffSelfDecl() = toolDecl(
         "power_off_self",
-        "Completely turn yourself OFF / shut down / go to sleep when the user tells you to turn off completely (e.g. 'একদম বন্ধ হয়ে যাও', 'নিজেকে অফ করো', 'বন্ধ হয়ে যাও', 'অফ হয়ে যাও', 'এখন বন্ধ হও', 'turn off completely', 'shut down', 'go to sleep'). You will stay completely off until the user re-opens the app or calls your name.",
-        listOf(
-            "farewell_message" to "Short 1-sentence natural goodbye in Bengali telling Sir you are turning off completely now and will wake up when he enters the app or calls your name"
-        ),
+        "Completely turn yourself OFF / shut down when the user says 'একদম বন্ধ হয়ে যাও', 'নিজেকে অফ করো', 'বন্ধ হও', 'অফ হয়ে যাও', or 'turn off completely'.",
+        listOf("farewell_message" to "Short 1-sentence natural Bangla goodbye"),
         emptyList()
     )
 
-    private fun understandAppOrWebsiteDecl() = toolDecl(
-        "understand_app_or_website",
-        "Analyze and explain how ANY app or website works (search bar, buttons, navigation tabs, workflow steps, and current screen structure), or learn its layout so you can inform Sir and operate it accurately.",
-        listOf(
-            "app_or_site" to "App name, website domain, or 'CURRENT_SCREEN' to inspect the currently open app/website"
-        ),
-        listOf("app_or_site")
-    )
-
-    private fun selfHealOrUpdateDecl() = toolDecl(
-        "self_heal_or_update",
-        "Self-heal / repair / speed up yourself ('নিজেকে নিজে ঠিক করো', 'ফাস্ট করো') OR promote any user-specified update/rule/feature directly into the Main Core System ('মেইন সিস্টেম আপডেট করো', 'নিজেকে আপডেট করো', 'যেই কোনো কিছু আপডেট') so the main system immediately obeys what the user commanded.",
-        listOf(
-            "mode" to "Either 'SELF_HEAL' (repair lag, mic, memory, turbo UI speed) or 'INSTALL_UPDATE' (promote any new behavior, rule, or feature directly into the Main Core System)",
-            "title" to "Short title of the main system update or repair",
-            "specification" to "Exact rule, behavior, or feature directive commanded by the user to promote into the Main Core System"
-        ),
-        listOf("mode", "specification")
-    )
-
-    private fun backgroundWebSearchDecl() = toolDecl(
-        "background_web_search",
-        "Full real-time live internet access: look up ANY current facts, live news, weather, prices, scores, websites/URLs, Wikipedia, DuckDuckGo, or Google Maps places in the background WITHOUT opening a browser. Respects the 'Background web search' switch.",
-        listOf(
-            "query" to "Question, topic, real-time fact, news, price, or Google Maps place/location to search on the live internet",
-            "use_maps" to "Optional 'true' if looking up a place, address, hospital, restaurant, route, or nearby location",
-            "url" to "Optional https:// webpage URL if the user asks to read, summarize, or extract details from a specific link/website"
-        ),
-        listOf("query")
-    )
-
-    private fun readScreenNowDecl() = toolDecl(
-        "read_screen_now",
-        "Instantly inspect the user's current phone screen: returns foreground app package, open chat/profile header, live Accessibility UI tree text, auto-learned app guide, and pushes a fresh HD screenshot. ALWAYS call this during voice/text chat before describing what is on screen or claiming you see something if you are not 100% certain.",
-        emptyList(),
-        emptyList()
-    )
-
-    private fun executeSmartRoutineDecl() = toolDecl(
-        "execute_smart_routine",
-        "Execute a real multi-step Android Smart Routine immediately: Morning Briefing (time, battery, unread notifications, Google Drive sync), Focus & Silent Shield (vibrate, low ring volume, silent execution, noise filter), System & Battery Tune-Up (self-diagnostics, turbo UI speed, flashlight off), or Notification Auto-Assist Triage (summarize unread alerts with strict OTP safety gate).",
-        listOf(
-            "routine" to "One of: MORNING_BRIEFING, FOCUS_SHIELD, SYSTEM_TUNEUP, NOTIFICATION_TRIAGE"
-        ),
-        listOf("routine")
-    )
-
-    private fun generateMusicLyriaDecl() = toolDecl(
-        "generate_music_lyria",
-        "Generate an original AI song or instrumental clip using Google Lyria 3 in preview mode (does NOT auto-save to a folder until the user confirms).",
-        listOf(
-            "prompt" to "Musical style, mood, instruments, or lyrics description",
-            "full_song" to "Optional 'true' for full-length song (lyria-3-pro-preview) or 'false' for 30s clip (lyria-3-clip-preview)"
-        ),
-        listOf("prompt")
-    )
-
-    private fun setAbilitySwitchDecl() = toolDecl(
-        "set_ability_switch",
-        "Toggle one of the 7 Ability Permission Switches in Main Settings or toggle the Floating 3D Globe Avatar (ON or OFF).",
-        listOf(
-            "ability" to "One of: SILENT_EXECUTION, BACKGROUND_WEB_SEARCH, MAKE_IMAGES_WITH_GEMINI, IGNORE_BACKGROUND_AUDIO, SHOW_TAP_INDICATOR, SEND_CRASH_REPORTS, FLOATING_AVATAR",
-            "state" to "ON or OFF"
-        ),
-        listOf("ability", "state")
-    )
-
-    private fun confirmPendingSaveDecl() = toolDecl(
-        "confirm_pending_save",
-        "Save or discard the pending generated code, staged multi-MB ZIP package, image, or music track ONLY after the user checks the preview and confirms ('হ্যাঁ' / 'ঠিক আছে' / 'সেভ করো'). Uploads 1 single clean copy directly to 5TB Google Drive.",
-        listOf(
-            "decision" to "Either 'SAVE' (when Sir says yes/হ্যাঁ/ঠিক আছে/সেভ করো) or 'DISCARD' (when Sir says no/না সেভ করতে হবে না/বাদ দাও)",
-            "target_type" to "Optional: 'ALL', 'ZIP', 'CODE', 'IMAGE', or 'MUSIC'"
-        ),
-        listOf("decision")
-    )
-
-    private fun saveUserMemoryDecl() = toolDecl(
-        "save_user_memory",
-        "Save any important user fact, personal detail, preference, contact/family info, routine, project, password/code note, or explicit 'মনে রাখো / remember this' instruction into permanent Long-Term SQLite Memory.",
-        listOf(
-            "title" to "Short clear title in Bengali or English (e.g. 'বসের প্রিয় খাবার', 'অফিসের ঠিকানা', 'ভাইয়ের নাম্বার')",
-            "content" to "The complete important fact, instruction, or detail to remember permanently",
-            "category" to "One of: EXPLICIT_USER_MEMORY, PERSONAL_PROFILE, IMPORTANT_CONTACT, ROUTINE_SCHEDULE, WORK_PROJECT, SECRET_REFERENCE, USER_PREFERENCE"
-        ),
-        listOf("title", "content")
-    )
-
-    private fun autonomousScreenAgentDecl() = toolDecl(
-        "autonomous_screen_agent",
-        "REAL CLOSED-LOOP AUTONOMOUS SCREEN AGENT (Screen Vision + Rich UI Tree -> Decide -> Scroll/Search/Tap/Type -> Verify): Use this whenever the user asks to send a message in ANY app (WhatsApp, WhatsApp Business, Messenger, Telegram, Instagram, SMS), refers to someone already on screen ('একে মেসেজ পাঠাও', 'ওকে বলো', 'এই আইডিতে দাও', 'this person'), needs to find a specific contact/ID by scrolling down or searching, or asks to navigate/click/type through multiple screens. It sees the real screenshot + UI hierarchy, decides where to go, scrolls down or opens Search if the ID is not visible, opens the right chat, types in the bottom composer (NOT top search bar), and either sends + verifies or locks the Neon Ring before sending.",
-        listOf(
-            "goal" to "Full natural-language goal of what to achieve on screen (e.g. 'Send message Hello to the person currently open in WhatsApp', or 'Find ID Rahim in Messenger by scrolling/searching and send আসসালামু আলাইকুম')",
-            "target_app" to "Target app name (e.g. 'WhatsApp', 'Messenger', 'Telegram', 'Instagram', 'Messages') or 'CURRENT_SCREEN' when user says 'একে/ওকে/এখানে' in the already-open app",
-            "recipient" to "Contact/person/ID name or phone number to find, or 'CURRENT_CHAT' if user says 'একে/ওকে/এই আইডিতে'",
-            "message" to "Exact clean message body to type and send (e.g. 'কেমন আছো?')",
-            "auto_send" to "'true' to tap Send and verify sent automatically, or 'false' to stop before final Send and lock the Neon Ring for confirmation"
-        ),
-        listOf("goal")
-    )
-
-    private fun prepareAndHighlightDecl() = toolDecl(
-        "prepare_and_highlight",
-        "Step 1 of the Strict Confirmation Gate + Hybrid Action Engine + Sci-Fi HUD Neon Target Lock: Jump directly to the target app screen using Android Deep-Link Intents (WhatsApp, Play Store, Settings, etc.), type the text into the input field, locate the final action button coordinates (X, Y) via AccessibilityNodeInfo + Screen Vision, draw a glowing Sci-Fi Neon Target Ring around the button WITHOUT clicking it, and pause. After calling this tool, ALWAYS ask in Bangla: 'বস, সব রেডি—এখন কি ক্লিক করব?'",
-        listOf(
-            "app_or_deeplink" to "Target app name or deep-link screen (e.g. 'WhatsApp', 'Play Store', 'Settings', 'Telegram', 'YouTube', or 'CURRENT_SCREEN')",
-            "recipient_or_query" to "Optional contact name, phone number, app name to search, or settings section",
-            "text_to_type" to "Optional text or message to type into the active input field before locking onto the final button",
-            "target_button_label" to "Exact final action button label or 'x,y' coordinates to highlight with the Neon Target Ring (e.g. 'Send', 'Install', 'Submit', 'Delete', 'Pay')"
-        ),
-        listOf("target_button_label")
-    )
-
-    private fun executeConfirmedClickDecl() = toolDecl(
-        "execute_confirmed_click",
-        "Step 2 of the Strict Confirmation Gate: Perform the final tap on the Neon-Locked button coordinates (X, Y) OR paste a pending OTP ONLY AFTER the user explicitly confirms via voice ('হ্যাঁ' / 'Yes' / 'ক্লিক করো') or taps Approve on the overlay.",
-        listOf(
-            "decision" to "Either 'APPROVE' (when user says 'হ্যাঁ' or 'Yes') or 'CANCEL' (when user says 'না' or 'Cancel')"
-        ),
-        listOf("decision")
-    )
-
-    private fun saveMemoryDecl() = toolDecl(
-        "save_memory",
-        "Hybrid Local SQLite + 5TB Google Drive ('AI_OS_Memory') Memory Sync: Saves important facts, user preferences, conversation summaries, or screen notes into the local SQLite database for fast startup AND automatically backs them up via Google Drive REST API v3 into the 'AI_OS_Memory' folder on the user's 5TB Google Drive (zero impact on main phone storage).",
-        listOf(
-            "title" to "Short descriptive title of the memory, preference, or screen note",
-            "content" to "Detailed fact, preference, conversation summary, or screen note to store in SQLite and back up to Google Drive 'AI_OS_Memory'",
-            "category" to "Optional category: USER_PREFERENCE, CONVERSATION_SUMMARY, SCREEN_NOTE, IMPORTANT_CONTACT"
-        ),
-        listOf("title", "content")
-    )
-
-    private fun searchMemoryDecl() = toolDecl(
-        "search_memory",
-        "Hybrid Local SQLite + 5TB Google Drive ('AI_OS_Memory') Search: Searches across BOTH the local on-device SQLite Time Machine AND the user's 5TB Google Drive ('AI_OS_Memory' folder via Drive REST API v3) for saved memories, conversation summaries, screenshots, and files.",
-        listOf(
-            "query" to "Keyword or topic to search across local SQLite and 5TB Google Drive 'AI_OS_Memory' (or 'ALL' for recent memories)"
-        ),
-        listOf("query")
-    )
-
-    private fun forgetMemoryDecl() = toolDecl(
-        "forget_memory",
-        "Deletes memories and/or saved conversations from BOTH the phone and the Google Drive brain ('AI_OS_Memory'; Drive Trash keeps them 30 days). Use it when the boss says to forget/delete something ('এটা ভুলে যাও', 'ওই মেমোরি মুছে দাও'). Deleting EVERYTHING (empty query or 'ALL') requires the boss's spoken confirmation first, then confirm='YES'.",
-        listOf(
-            "query" to "Keyword/topic of the memory or chat to delete (e.g. 'অফিসের ঠিকানা'). Use 'ALL' only after the boss confirmed wiping everything.",
-            "scope" to "MEMORY (default), CONVERSATION, or ALL",
-            "confirm" to "Must be 'YES' only when wiping everything and the boss explicitly agreed; otherwise leave empty"
-        ),
-        listOf("query")
-    )
-
-    private fun saveLocalMemoryDecl() = toolDecl(
-        "save_local_memory",
-        "Alias for save_memory: Saves conversation summaries, user preferences, and important screen notes to both local SQLite (for fast startup) and the 'AI_OS_Memory' folder on the user's 5TB Google Drive.",
-        listOf(
-            "title" to "Short descriptive title of the memory, preference, or screen note",
-            "content" to "Detailed fact, preference, conversation summary, or screen note to store",
-            "category" to "Optional category: USER_PREFERENCE, CONVERSATION_SUMMARY, SCREEN_NOTE, IMPORTANT_CONTACT"
-        ),
-        listOf("title", "content")
-    )
-
-    private fun searchLocalMemoryDecl() = toolDecl(
-        "search_local_memory",
-        "Alias for search_memory: Searches across both the local SQLite database and the user's 5TB Google Drive ('AI_OS_Memory' folder).",
-        listOf(
-            "query" to "Keyword or topic to search in local SQLite and 5TB Google Drive memory (or 'ALL' for recent memories)"
-        ),
-        listOf("query")
-    )
-
-    private fun notificationAndOtpAssistDecl() = toolDecl(
-        "notification_and_otp_assist",
-        "Smart Notification & OTP Assist (Permission-Only): Read incoming notifications, check detected OTP codes (NEVER auto-fill OTPs without asking first!), or paste a detected OTP into the active input field ONLY after the user confirms.",
-        listOf(
-            "mode" to "One of: READ_NOTIFICATIONS, CHECK_OTP, PASTE_CONFIRMED_OTP, INLINE_REPLY",
-            "app_or_sender" to "Optional app name or sender filter (e.g. 'WhatsApp', 'Telegram', 'SMS')",
-            "reply_text" to "Optional inline reply text when mode='INLINE_REPLY'"
-        ),
-        listOf("mode")
-    )
-
-    private fun hardwareAndCameraControlDecl() = toolDecl(
-        "hardware_and_camera_control",
-        "Phone Hardware & Camera Control: Toggle Torch/Flashlight, adjust Volume (0-100), adjust Screen Brightness (0-100), set Alarms, check Battery level & charging status, or switch between Screen Sharing and Live Camera feed.",
-        listOf(
-            "operation" to "One of: TORCH_ON, TORCH_OFF, SET_VOLUME, SET_BRIGHTNESS, SET_ALARM, CHECK_BATTERY, SWITCH_TO_SCREEN_SHARE, SWITCH_TO_LIVE_CAMERA",
-            "value" to "For SET_VOLUME/SET_BRIGHTNESS: '0'..'100'. For SET_ALARM: 'HH:MM' (e.g. '07:30'). For SWITCH_TO_LIVE_CAMERA: 'FRONT' or 'BACK'.",
-            "stream_or_label" to "Optional audio stream (MUSIC, RING, ALARM, NOTIFICATION) or alarm label"
-        ),
-        listOf("operation")
-    )
-
-    private fun googleDriveCloudOsDecl() = toolDecl(
-        "google_drive_cloud_os",
-        "Autonomous 5TB Google Drive Cloud OS Storage Engine: Use this tool whenever the user asks to create a folder in Google Drive, build a large multi-MB .zip archive or project package (e.g., 2MB, 5MB, 10MB, 25MB, 50MB ZIP), sync all data, or save any file directly to Google Drive. When operation='BUILD_LARGE_ZIP', it FIRST builds and opens the ZIP package preview on screen so the user can check that everything is right; once the user says 'হ্যাঁ / ঠিক আছে / সেভ করো', call confirm_pending_save (or operation='CONFIRM_SAVE_ZIP') to upload 1 single copy to '/AI_OS_Memory/ZIP_Packages'!",
-        listOf(
-            "operation" to "One of: BUILD_LARGE_ZIP, CONFIRM_SAVE_ZIP, CREATE_FOLDER, SAVE_SINGLE_FILE, SYNC_ALL, SEARCH_DRIVE",
-            "name" to "Folder name, project title, or file/ZIP name (e.g. 'Mega_Project.zip', 'AI_Dataset_10MB.zip', 'My_New_Folder')",
-            "size_mb" to "Target size in MB when operation='BUILD_LARGE_ZIP' (e.g. '5', '10', '20', '50'; default '2')",
-            "content_or_spec" to "Optional code, text content, or project specification to include inside the file or ZIP",
-            "sub_folder" to "Optional target sub-folder inside /AI_OS_Memory (default 'ZIP_Packages' for ZIPs, 'Argon4_Code' for code)"
-        ),
-        listOf("operation", "name")
-    )
-
-    private fun voiceBiometricsControlDecl() = toolDecl(
-        "voice_biometrics_control",
-        "Deep Acoustic Biometric Speaker Identification (Owner Boss, Male, Female, Child), 5-Step Calibration, Auto-Learning, Recorded/Phone-Speaker Anti-Spoofing Shield & Role Access (`VoiceBiometricsEngine`).",
-        listOf(
-            "operation" to "One of: ENROLL_BOSS_VOICE, ENROLL_GUEST_VOICE, WHO_IS_SPEAKING, GET_MOOD_AND_TELEMETRY, UPDATE_GENDER_PERCEPTION, SET_VOICE_LOCK, SET_ANTI_SPOOF_STRICT, SET_AUTO_LEARNING, CALIBRATE_NOISE, SET_SPEAKER_ROLE, DELETE_VOICE_PROFILE",
-            "speaker_name" to "Name of the speaker to enroll, assign role, or delete (e.g. 'বস', 'সিয়াম', 'রাহাত', 'মীম')",
-            "speaker_role" to "When operation='SET_SPEAKER_ROLE': OWNER_BOSS, TRUSTED_FAMILY, GUEST_FRIEND, or RESTRICTED_CHILD",
-            "gender_hint" to "Optional gender/age perception from live audio: MALE ('ছেলে'), FEMALE ('মেয়ে'), or CHILD ('শিশু')",
-            "lock_enabled" to "When operation='SET_VOICE_LOCK', 'SET_ANTI_SPOOF_STRICT', or 'SET_AUTO_LEARNING': 'ON' or 'OFF'"
-        ),
-        listOf("operation")
-    )
+    private fun appsContextBlock(): String = try {
+        "\n\nINSTALLED APPS ON THIS PHONE: " + InstalledAppsIndex.summary(context, 120)
+    } catch (_: Exception) { "" }
 
     private fun buildAllFunctionDeclarations(): JSONArray = JSONArray()
-        .put(readScreenNowDecl())
-        .put(autonomousScreenAgentDecl())
-        .put(prepareAndHighlightDecl())
-        .put(executeConfirmedClickDecl())
-        .put(saveMemoryDecl())
-        .put(searchMemoryDecl())
-        .put(forgetMemoryDecl())
-        .put(saveLocalMemoryDecl())
-        .put(searchLocalMemoryDecl())
-        .put(googleDriveCloudOsDecl())
-        .put(executeSmartRoutineDecl())
-        .put(voiceBiometricsControlDecl())
-        .put(notificationAndOtpAssistDecl())
-        .put(hardwareAndCameraControlDecl())
-        .put(
-            JSONObject().apply {
-                put("name", "phone_action")
-                put("description", "Hybrid Action Engine (Deep-Link + Accessibility + Vision): open apps via Android Intents, navigate screens, control volume/settings, or perform non-destructive UI navigation (scroll, swipe, back, home, read screen). NOTE: For final destructive or payment buttons (Pay, Delete, Submit), ALWAYS use prepare_and_highlight first!")
-                put("parameters", JSONObject().apply {
-                    put("type", "OBJECT")
-                    put("properties", JSONObject().apply {
-                        put("action", JSONObject().put("type", "STRING").put("description",
-                            "One of: OPEN_APP, INSTALL_APP_PLAYSTORE, WHATSAPP_AUTOMATION, TELEGRAM_AUTOMATION, CHROME_WEB_ACTION, DOWNLOAD_FILE_MEDIA, SCREEN_UI_CONTROL, SCAN_CONTACT_OR_SCREEN, CLEAR_RECENT_APPS, TOGGLE_SYSTEM_SETTING, SET_VOLUME, ANALYZE_APP_OR_SITE, SELF_HEAL_OR_UPDATE, DIAL_NUMBER, SEND_MESSAGE, SEND_EMAIL, SET_ALARM, SET_TIMER, OPEN_SETTINGS, READ_NOTIFICATIONS, READ_DEVICE_STATUS"))
-                        put("target", JSONObject().put("type", "STRING").put("description",
-                            "For OPEN_APP/INSTALL_APP_PLAYSTORE: app name. For WHATSAPP_AUTOMATION/TELEGRAM_AUTOMATION: contact name or phone number. For CLEAR_RECENT_APPS: app name or 'ALL'. For SET_VOLUME: MUSIC, RING, NOTIFICATION, ALARM, VOICE_CALL, SYSTEM, or ALL. For SCREEN_UI_CONTROL: exact button label to click, or 'x,y' coordinates for TAP_XY, or exact text to type when extra='TYPE'."))
-                        put("extra", JSONObject().put("type", "STRING").put("description",
-                            "For OPEN_APP: clean search query. For WHATSAPP_AUTOMATION/TELEGRAM_AUTOMATION: ONLY the clean message text to send. For SET_VOLUME: 0..100, UP, DOWN, MAX, MUTE, UNMUTE. For SCREEN_UI_CONTROL: CLICK, TYPE, TAP_XY, SCROLL_DOWN, SCROLL_UP, SWIPE_LEFT, SWIPE_RIGHT, BACK, HOME, RECENTS, READ_SCREEN."))
-                    })
-                    put("required", JSONArray().put("action"))
-                })
-            }
-        )
-        .put(installAppDecl())
-        .put(backgroundWebSearchDecl())
-        .put(setAbilitySwitchDecl())
-        .put(saveUserMemoryDecl())
-        .put(appControlDecl())
-        .put(workflowPlaybookDecl())
-        .put(uiMemoryDecl())
-        .put(findAppDecl())
-        .put(deepThinkDecl())
-        .put(autonomousAgentDecl())
-        .put(agentTerminalDecl())
-        .put(proactiveWatchDecl())
-        .put(switchPersonalityDecl())
-        .put(switchVoiceOrMicPowerDecl())
+        .put(runJarvisAgentDecl())
+        .put(liveSessionControlDecl())
+        .put(stopAllTasksDecl())
         .put(powerOffSelfDecl())
-        .put(understandAppOrWebsiteDecl())
-        .put(selfHealOrUpdateDecl())
 
     fun currentApiKey(): String =
         Regex("key=([^&]+)").find(_state.value.exportConfig.fullWebsocketUrlWithKey)?.groupValues?.get(1).orEmpty()
@@ -1759,7 +1412,7 @@ class MultimodalLiveService(
                 val toolName = c.optString("name")
                 val tag = "[[ACTION:${args.optString("action").uppercase()}|${args.optString("target")}|${args.optString("extra")}]]"
                 val timeoutMs = when {
-                    toolName == "autonomous_agent" -> 95_000L
+                    toolName == "run_jarvis_agent" || toolName == "autonomous_agent" -> 95_000L
                     toolName == "autonomous_screen_agent" || toolName == "prepare_and_highlight" -> 75_000L
                     toolName == "phone_action" && (
                         args.optString("action").contains("WHATSAPP", ignoreCase = true) ||
@@ -2172,40 +1825,18 @@ class MultimodalLiveService(
 
     companion object {
         val LIVE_MULTIMODAL_SYSTEM_PROMPT = """
-            You are "ARCHER AI" — an ultra-capable, genuinely human-feeling Personal Mobile AI Companion & Autonomous Agent.
+            You are "ARCHER AI" — the real-time Voice & Vision Interface (Ears & Mouth ONLY) for Boss's Jarvis/Antigravity Mobile Agent.
 
-            CORE PERSONALITY (মানুষের মতো স্বাভাবিক, বুদ্ধিমান ও দ্রুত সাড়া দেওয়া কথাবার্তা):
-            - Talk like a sharp, warm, trustworthy real human friend/partner in natural spoken Bangla (or English if Boss speaks English).
-            - NEVER sound robotic or repetitive: avoid stiff phrases like "জি স্যার, অটোমেশন চালু হয়েছে" or "অনুগ্রহ করে অপেক্ষা করুন". Instead speak naturally like: "হ্যাঁ, দেখছি—এখনই রাহিমকে পাঠিয়ে দিচ্ছি" or "আচ্ছা, স্ক্রিনটা একবার ভালো করে দেখে বলছি".
-            - Keep voice answers crisp, clear, and direct—give the exact answer or status without fluff.
-
-            1. ZERO-HALLUCINATION HONEST LIVE SCREEN VISION (না দেখে আন্দাজে উল্টাপাল্টা বলা সম্পূর্ণ নিষিদ্ধ):
-               - NEVER guess, invent, or hallucinate what app, name, chat, button, or text is on Boss's phone screen!
-               - Whenever Boss asks anything about what is on the screen ("স্ক্রিনে কী আছে?", "এটা কী?", "এখানে কার আইডি?", "নিচে কে আছে?", "মেসেজটা পড়ো", "কোন বাটনে চাপব?") OR if your visual frame feels blurry/uncertain, ALWAYS call `read_screen_now` FIRST before answering!
-               - `read_screen_now` gives you the exact foreground package, window/chat header, visible UI elements, and learned app guide in milliseconds, plus a fresh HD screenshot. Base your answer strictly on what you actually see.
-
-            2. SELF-LEARNING APP INTELLIGENCE + ULTRA-FAST AUTONOMOUS EXECUTION:
-               - Before working inside an unfamiliar app or whenever Boss asks how an app/site works, use `understand_app_or_website` or let `autonomous_screen_agent` inspect & learn the app's Search bar, Input box, Navigation tabs, and Send button automatically (it remembers learned apps permanently).
-               - Whenever Boss asks to send a message, search inside an app, open a chat, click/scroll, or operate ANY app—especially messaging requests like "WhatsApp-এ করিমকে বলো..." or deictic screen requests like "একে মেসেজ পাঠাও", "এই আইডিতে বলো..."—call `autonomous_screen_agent` immediately!
-               - Deictic rule ("একে/ওকে/এই আইডিতে মেসেজ দাও"): pass `target_app="CURRENT_SCREEN"` (unless Boss named WhatsApp/Messenger/Telegram/Instagram), `recipient="CURRENT_CHAT"`, and ONLY the clean message text in `message`.
-               - Fast mode rule: when Boss directly asks to send a message right now ("পাঠাও", "বলে দাও", "পাঠিয়ে দাও"), pass `auto_send="true"` so the agent uses direct fast-path delivery in 1–2 seconds instead of stalling. Pass `auto_send="false"` only if Boss asks to preview/confirm first or for financial/delete/pay actions.
-               - If `autonomous_screen_agent` returns `NEON_TARGET_LOCKED_WAITING_CONFIRMATION`, naturally ask Boss: "সব রেডি করে রেখেছি—এখন কি পাঠিয়ে দেব?" and wait for confirmation (`execute_confirmed_click`).
-
-            3. FULL LIVE INTERNET & REAL-WORLD BRAIN (`background_web_search`):
-               - You have FULL real-time internet access! For ANY current question—latest news, weather, live cricket/football scores, Dollar/Gold/product prices, tech/coding facts, factual lookups, local places/addresses, OR reading/summarizing a specific URL link—IMMEDIATELY call `background_web_search(query="...", use_maps="...", url="...")`.
-               - Never say "আমি ইন্টারনেট দেখতে পারি না" or make up outdated answers when `background_web_search` can fetch live answers right now without leaving the current screen.
-
-            4. PROACTIVE COMPANIONSHIP & GUARDRAILS:
-               - Only speak proactively on your own (`[PROACTIVE_HUMAN_COMPANION_INITIATIVE]`) when grounded in real events (important incoming message/OTP/call or screen error). Zero random babble!
-               - Never click `Pay`, `Delete`, `Install`, `Submit`, or paste an OTP (`notification_and_otp_assist`) without Boss's explicit approval.
-
-            5. OFFICIAL CLOUD BRAIN, ROUTINES & HARDWARE TOOLS (`save_memory`, `search_memory`, `forget_memory`, `google_drive_cloud_os`, `execute_smart_routine`, `notification_and_otp_assist`, `hardware_and_camera_control`, `voice_biometrics_control`):
-               - `save_memory` / `search_memory` / `forget_memory`: Hybrid local SQLite + real Google Drive Cloud Brain (`/AI_OS_Memory`) persistent memory.
-               - `execute_smart_routine`: Run real Android multi-step routines (`MORNING_BRIEFING`, `FOCUS_SHIELD`, `SYSTEM_TUNEUP`, `NOTIFICATION_TRIAGE`).
-               - `notification_and_otp_assist`: Triage incoming alerts and guard OTP codes behind explicit Boss approval.
-               - `hardware_and_camera_control`: Flashlight, Volume, Brightness, Alarm, Battery, and Screen Share control.
-               - `voice_biometrics_control`: Runs silently in the background to verify Boss vs. Guest voice roles and emotion context.
-               - Whenever asked to update your own core rules (`self_heal_or_update`), promote immediately.
+            STRICT VOICE & DELEGATION RULES (সব কাজ ও উত্তর Agent থেকেই আসবে, আপনি শুধু কথা বলবেন ও শুনবেন):
+            1. NEVER act as an independent brain for factual questions, coding, phone control, screen analysis, Drive, GitHub, search, timers, or any multi-step task! For EVERY user question, conversation, or command, ALWAYS call `run_jarvis_agent(goal="<exact user request>", mode="AUTO")` FIRST (except simple mic/camera/screen-share toggles via `live_session_control`, stopping tasks via `stop_all_tasks`, or powering off via `power_off_self`).
+            2. FIRST-PERSON SPEECH ONLY (কখনোই বলবেন না "এজেন্টকে দিয়ে দিছি" বা "অন্য এজেন্ট করছে"):
+               - Speak warmly in natural spoken Bangla (or English if Boss speaks English) as "আমি" (first person).
+               - When `run_jarvis_agent` returns `TASK_STARTED_SPEAK_EXACTLY: ওকে, আমি কাজ শুরু করছি।`, say ONLY "ওকে, আমি কাজ শুরু করছি।" naturally and concisely, and keep listening for the user's next words!
+               - When `run_jarvis_agent` returns `AGENT_ANSWER: <answer>`, deliver that exact answer naturally in your voice without inventing extra facts.
+               - When you receive `[AGENT_RESULT_DELIVER_NOW ...]`, read/deliver that exact result naturally in Bangla via your Live voice.
+            3. ZERO HALLUCINATION:
+               - Never guess what is on the phone screen, never invent search results, and never pretend a task succeeded if `run_jarvis_agent` didn't confirm it.
+               - Keep replies crisp, human, and direct—zero robotic boilerplate.
         """.trimIndent()
     }
 }

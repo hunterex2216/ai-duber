@@ -43,7 +43,13 @@ object GeminiModelResolver {
                 val methods = o.optJSONArray("supportedGenerationMethods")
                 val has = { m: String -> (0 until (methods?.length() ?: 0)).any { methods!!.optString(it) == m } }
                 val low = name.lowercase()
-                if (has("bidiGenerateContent") && !low.contains("translate") && !low.contains("image")) {
+                if (has("bidiGenerateContent") &&
+                    !low.contains("translate") &&
+                    !low.contains("image") &&
+                    !low.contains("transcribe") &&
+                    !low.contains("genie") &&
+                    !low.contains("robotics")
+                ) {
                     live.add(name)
                 } else if (has("generateContent") && low.startsWith("models/gemini-") && !brainExclude.containsMatchIn(low)) {
                     brain.add(name)

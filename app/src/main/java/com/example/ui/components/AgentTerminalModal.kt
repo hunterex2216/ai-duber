@@ -245,7 +245,7 @@ fun AutonomousBrainCompactBar(
             // Right Controls: STOP (when active) + Terminal Launcher
             if (brainState.isActive) {
                 Button(
-                    onClick = { AutonomousAgentBrain.abortCurrentRun() },
+                    onClick = { AutonomousAgentBrain.stopAllTasksAndTimers() },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = PulseRose,
                         contentColor = Color.Black
@@ -341,7 +341,7 @@ fun AgentTerminalModal(
                 "msg", "messages", "notif", "code", "run", "check",
                 "net", "curl", "ping", "sys", "status", "flush",
                 "serve", "localhost", "server", "bot", "bots",
-                "mcp", "adb", "shell"
+                "mcp", "adb", "shell", "tasks", "task", "timers", "timer", "stopall"
             )
             val firstToken = lower.split(Regex("\\s+")).firstOrNull().orEmpty()
             val isExplicitAgentOrder = lower.startsWith("agent ")
@@ -576,6 +576,8 @@ fun AgentTerminalModal(
                 ) {
                     val quickChips = listOf(
                         "🌐 Localhost" to "serve start",
+                        "📋 Tasks" to "tasks",
+                        "⏱️ Timers" to "timers",
                         "🤖 Bots" to "bot list",
                         "🔌 MCP" to "mcp tools",
                         "📱 ADB" to "adb devices",

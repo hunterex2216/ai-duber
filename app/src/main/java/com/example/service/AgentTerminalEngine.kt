@@ -378,6 +378,38 @@ object AgentTerminalEngine {
                     HybridAdbBridgeEngine.handleCliCommand(context, listOf("shell") + args).also { (ec, _) -> exitCode = ec }.second
                 }
 
+                "tasks", "task" -> {
+                    val sub = args.firstOrNull().orEmpty().lowercase(Locale.ROOT)
+                    when (sub) {
+                        "stop" -> {
+                            val tid = args.getOrNull(1).orEmpty()
+                            if (tid.isBlank()) {
+                                exitCode = 1
+                                "Usage: tasks stop <taskId>"
+                            } else {
+                                AutonomousAgentBrain.stopBackgroundTask(tid)
+                            }
+                        }
+                        "stopall", "stop-all" -> AutonomousAgentBrain.stopAllTasksAndTimers()
+                        else -> AutonomousAgentBrain.listTasksSummary()
+                    }
+                }
+
+                "timers", "timer" -> {
+                    val sub = args.firstOrNull().orEmpty().lowercase(Locale.ROOT)
+                    when (sub) {
+                        "set", "add" -> {
+                            val secs = args.getOrNull(1)?.filter { it.isDigit() }?.toIntOrNull() ?: 60
+                            val label = args.drop(2).joinToString(" ").ifBlank { "রিমাইন্ডার" }
+                            AutonomousAgentBrain.startCountdownTimer(context, secs, label)
+                        }
+                        "cancel", "stop" -> AutonomousAgentBrain.cancelTimer(args.drop(1).joinToString(" "))
+                        else -> AutonomousAgentBrain.listTimersSummary()
+                    }
+                }
+
+                "stopall" -> AutonomousAgentBrain.stopAllTasksAndTimers()
+
                 "flush" -> {
                     val res = flushTerminalLogToGoogleDrive(context)
                     exitCode = if (res.first) 0 else 1

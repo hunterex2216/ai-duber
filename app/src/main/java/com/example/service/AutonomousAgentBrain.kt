@@ -7,6 +7,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,6 +21,8 @@ import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class AutonomousBrainMode(val labelBn: String) {
     STANDBY("STANDBY • বসের আদেশের অপেক্ষায়"),
@@ -64,6 +67,53 @@ data class MissionPlanStep(
     val status: MissionPlanStepStatus = MissionPlanStepStatus.PENDING
 )
 
+data class JarvisBackgroundTask(
+    val id: String,
+    val goal: String,
+    val status: String = "RUNNING", // RUNNING, DONE, STOPPED, ERROR
+    val startedAt: String = "",
+    val summaryBn: String = ""
+)
+
+data class JarvisTimerItem(
+    val id: String,
+    val label: String,
+    val remainingSeconds: Int,
+    val totalSeconds: Int
+)
+
+/**
+ * Unified Bridge connecting the Autonomous Agent Brain to ALL device/app capabilities
+ * (Screen Automation, Accessibility, Routines, Web Search, Image Studio, Memory, Hardware,
+ * Notifications, Voice Biometrics, and Multimodal Live API Audio Output).
+ */
+interface AgentPlatformBridge {
+    suspend fun executePhoneOrScreenAction(
+        goal: String,
+        targetApp: String,
+        recipient: String,
+        message: String,
+        autoSend: Boolean
+    ): String
+
+    suspend fun readLiveScreenSnapshot(): String
+    suspend fun installApp(appName: String, isUpdate: Boolean): String
+    suspend fun runSmartRoutine(routineId: String): String
+    suspend fun webSearch(query: String, useMaps: Boolean, url: String): String
+    suspend fun generateImage(prompt: String, editExisting: Boolean): String
+    suspend fun memoryOp(op: String, title: String, content: String, category: String, query: String): String
+    suspend fun hardwareControl(op: String, value: String, label: String): String
+    suspend fun notificationAssist(mode: String, appOrSender: String, replyText: String): String
+    suspend fun voiceBiometrics(op: String, speakerName: String, role: String, genderHint: String, lockEnabled: String): String
+    suspend fun voiceSettings(voice: String, micBoost: String, audioRoute: String, personality: String, customRule: String): String
+    suspend fun sendGeneratedFile(recipient: String, fileName: String, sendAsZip: Boolean, caption: String): String
+    fun confirmPendingSave(shouldSave: Boolean): String
+    fun selfHealOrUpdate(mode: String, title: String, spec: String): String
+    fun speakViaLiveApi(text: String)
+    fun showStatusReply(text: String)
+    fun stopAllExternalMacros()
+}
+
 data class AutonomousBrainState(
     val mode: AutonomousBrainMode = AutonomousBrainMode.STANDBY,
     val activeGoal: String = "",
@@ -76,27 +126,27 @@ data class AutonomousBrainState(
     val finalReportBn: String = "",
     val activeModelName: String = "gemini-3.8-flash",
     val totalToolsExecuted: Int = 0,
-    val isTerminalOverlayRequested: Boolean = false
+    val isTerminalOverlayRequested: Boolean = false,
+    val activeTasks: List<JarvisBackgroundTask> = emptyList(),
+    val activeTimers: List<JarvisTimerItem> = emptyList()
 ) {
     val isActive: Boolean
         get() = mode == AutonomousBrainMode.PLANNING ||
             mode == AutonomousBrainMode.EXECUTING_TOOL ||
             mode == AutonomousBrainMode.WAITING_BOSS_APPROVAL ||
-            mode == AutonomousBrainMode.SELF_CORRECTING
+            mode == AutonomousBrainMode.SELF_CORRECTING ||
+            activeTasks.any { it.status == "RUNNING" }
 }
 
 /**
- * Archer AI v5.0 — Boss-Gated Autonomous ReAct Agent Brain.
+ * Archer AI v6.5 — Unified Jarvis/AntiGem Autonomous Agent Brain.
  *
  * Core Contract:
- * 1. STRICT BOSS STANDBY GATE: Never runs unprompted in the background. Only executes when explicitly
- *    ordered by the Boss (voice, Home Command, or Agent Terminal).
- * 2. REAL MULTI-STEP REACT LOOP (up to 8 autonomous iterations):
- *    Thought -> Tool Selection -> Terminal/Cloud Execution -> Observation -> Self-Correction -> Final Report.
- * 3. RISK TIER-2 BOSS APPROVAL GATE: Pauses ONLY for risky/destructive actions (`drive_delete`, `msg_reply`,
- *    `purge_local`) and resumes immediately when the Boss approves or adapts when rejected.
- * 4. 100% GOOGLE DRIVE-ONLY: Saves completed run traces and terminal logs straight from RAM to Drive
- *    (`/AI_OS_Memory/Agent_Runs` and `/AI_OS_Memory/Terminal_Logs`) with ZERO local phone files!
+ * 1. Multimodal Live API handles ONLY listening and speaking; this Agent handles ALL thinking,
+ *    answering, phone/screen control, coding, terminal, Drive, GitHub, localhost, bots, MCP, ADB & timers.
+ * 2. Quick turns return an immediate verified answer for the Live API to speak aloud.
+ * 3. Multi-step / heavy jobs launch as tracked background tasks, immediately speak "ওকে, আমি কাজ শুরু করছি।"
+ *    via Live API, and deliver the final result back through Live API when complete.
  */
 object AutonomousAgentBrain {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -108,6 +158,19 @@ object AutonomousAgentBrain {
 
     @Volatile
     private var pendingApprovalDeferred: CompletableDeferred<Boolean>? = null
+
+    @Volatile
+    var platformBridge: AgentPlatformBridge? = null
+        private set
+
+    private val taskSeq = AtomicInteger(1)
+    private val timerSeq = AtomicInteger(1)
+    private val backgroundTaskJobs = ConcurrentHashMap<String, Job>()
+    private val timerJobs = ConcurrentHashMap<String, Job>()
+
+    fun registerPlatformBridge(bridge: AgentPlatformBridge) {
+        platformBridge = bridge
+    }
 
     private val FALLBACK_MODELS = listOf(
         "models/gemini-3.8-flash",
@@ -162,9 +225,242 @@ object AutonomousAgentBrain {
             it.copy(
                 mode = AutonomousBrainMode.ABORTED,
                 pendingApproval = null,
-                finalReportBn = "জি স্যার, আপনার নির্দেশে অটোনমাস এজেন্ট থামানো হয়েছে।"
+                finalReportBn = "জি স্যার, আপনার নির্দেশে কাজ থামানো হয়েছে।"
             )
         }
+    }
+
+    fun stopAllTasksAndTimers(): String {
+        abortCurrentRun()
+        backgroundTaskJobs.values.forEach { runCatching { it.cancel() } }
+        backgroundTaskJobs.clear()
+        timerJobs.values.forEach { runCatching { it.cancel() } }
+        timerJobs.clear()
+        platformBridge?.stopAllExternalMacros()
+        _state.update { st ->
+            st.copy(
+                activeTasks = st.activeTasks.map { t ->
+                    if (t.status == "RUNNING") t.copy(status = "STOPPED", summaryBn = "থামানো হয়েছে") else t
+                },
+                activeTimers = emptyList()
+            )
+        }
+        return "ওকে, চলমান সব কাজ এবং টাইমার বন্ধ করে দিয়েছি।"
+    }
+
+    fun stopBackgroundTask(taskId: String): String {
+        val job = backgroundTaskJobs.remove(taskId.trim()) ?: return "টাস্ক '$taskId' চালু নেই।"
+        job.cancel()
+        _state.update { st ->
+            st.copy(activeTasks = st.activeTasks.map { t ->
+                if (t.id == taskId.trim()) t.copy(status = "STOPPED", summaryBn = "বসের নির্দেশে বন্ধ") else t
+            })
+        }
+        return "টাস্ক '$taskId' বন্ধ করে দিয়েছি।"
+    }
+
+    fun listTasksSummary(): String {
+        val tasks = _state.value.activeTasks
+        if (tasks.isEmpty()) return "বর্তমানে কোনো ব্যাকগ্রাউন্ড টাস্ক নেই।"
+        return buildString {
+            appendLine("📋 চলমান ও সাম্প্রতিক টাস্ক (${tasks.size}টি):")
+            tasks.takeLast(8).reversed().forEach { t ->
+                appendLine("  • [${t.id}] (${t.status}) ${t.goal.take(60)} — ${t.summaryBn.take(60)}")
+            }
+        }.trimEnd()
+    }
+
+    fun startCountdownTimer(context: Context, seconds: Int, label: String): String {
+        val safeSec = seconds.coerceIn(3, 86_400)
+        val cleanLabel = label.trim().ifBlank { "রিমাইন্ডার" }
+        val id = "tmr-${timerSeq.getAndIncrement()}"
+        val item = JarvisTimerItem(id = id, label = cleanLabel, remainingSeconds = safeSec, totalSeconds = safeSec)
+        _state.update { it.copy(activeTimers = (it.activeTimers + item).takeLast(10)) }
+        val job = scope.launch {
+            var rem = safeSec
+            while (rem > 0) {
+                delay(1000L)
+                rem--
+                _state.update { st ->
+                    st.copy(activeTimers = st.activeTimers.map { if (it.id == id) it.copy(remainingSeconds = rem) else it })
+                }
+            }
+            timerJobs.remove(id)
+            _state.update { st -> st.copy(activeTimers = st.activeTimers.filterNot { it.id == id }) }
+            val doneMsg = "⏰ সময় শেষ হয়েছে: '$cleanLabel' ($safeSec সেকেন্ড পূর্ণ হয়েছে)।"
+            AgentTerminalEngine.appendLine(TerminalLineKind.SUCCESS, doneMsg, actor = "AGENT")
+            platformBridge?.showStatusReply(doneMsg)
+            platformBridge?.speakViaLiveApi(doneMsg)
+        }
+        timerJobs[id] = job
+        val minText = if (safeSec >= 60 && safeSec % 60 == 0) "${safeSec / 60} মিনিট" else "$safeSec সেকেন্ড"
+        return "ওকে, '$cleanLabel'-এর জন্য $minText-এর টাইমার সেট করেছি।"
+    }
+
+    fun listTimersSummary(): String {
+        val timers = _state.value.activeTimers
+        if (timers.isEmpty()) return "কোনো অ্যাক্টিভ টাইমার নেই।"
+        return timers.joinToString("\n") { "⏱️ [${it.id}] ${it.label}: বাকি ${it.remainingSeconds}s" }
+    }
+
+    fun cancelTimer(idOrLabel: String): String {
+        val q = idOrLabel.trim()
+        val target = _state.value.activeTimers.firstOrNull {
+            q.isBlank() || it.id.equals(q, true) || it.label.contains(q, true)
+        } ?: return "বাতিল করার মতো কোনো টাইমার পাওয়া যায়নি।"
+        timerJobs.remove(target.id)?.cancel()
+        _state.update { st -> st.copy(activeTimers = st.activeTimers.filterNot { it.id == target.id }) }
+        return "টাইমার '${target.label}' বাতিল করেছি।"
+    }
+
+    /**
+     * Unified Jarvis/AntiGem Entry Point for BOTH Multimodal Live Voice AND Text Chat.
+     * - Quick turns (conversation, screen read, status, battery, timer, memory search, voice settings, stop)
+     *   run synchronously and return the exact Agent answer for Live API to speak immediately.
+     * - Heavy/multi-step jobs (coding, localhost, apps/messages, Drive, GitHub, bots, MCP, ADB, web research)
+     *   start in the background, immediately say "ওকে, আমি কাজ শুরু করছি।", and deliver the final result
+     *   back via Live API when complete!
+     */
+    suspend fun handleVoiceOrChatTurn(
+        context: Context,
+        goal: String,
+        apiKey: String,
+        requestedMode: String = "AUTO",
+        fromVoice: Boolean = true
+    ): String = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext
+        val cleanGoal = goal.trim()
+        if (cleanGoal.isBlank()) return@withContext "বলুন, কী কাজ করতে হবে?"
+
+        val low = cleanGoal.lowercase(Locale.ROOT)
+        val isExplicitStop = low == "stop" || low == "থামো" || low == "সব বন্ধ করো" || low == "কাজ থামাও"
+        if (isExplicitStop) {
+            return@withContext "AGENT_ANSWER: ${stopAllTasksAndTimers()}"
+        }
+
+        val wantsBackground = when (requestedMode.uppercase(Locale.ROOT)) {
+            "SYNC" -> false
+            "BACKGROUND" -> true
+            else -> shouldRunAsBackgroundTask(low)
+        }
+
+        if (wantsBackground) {
+            val openTerm = low.contains("টার্মিনাল") || low.contains("terminal") ||
+                low.contains("কোড") || low.contains("code") || low.contains("html") ||
+                low.contains("ওয়েব") || low.contains("website") || low.contains("localhost") ||
+                low.contains("লোকালহোস্ট") || low.contains("adb") || low.contains("mcp") ||
+                low.contains("বট") || low.contains("bot") || low.contains("github") ||
+                low.contains("drive") || low.contains("ড্রাইভ")
+            launchBackgroundJarvisTask(
+                context = appCtx,
+                bossOrder = cleanGoal,
+                apiKey = apiKey,
+                openTerminal = openTerm,
+                speakStartCue = !fromVoice
+            )
+            return@withContext "TASK_STARTED_SPEAK_EXACTLY: ওকে, আমি কাজ শুরু করছি।"
+        }
+
+        val answer = executeBossOrderBlocking(
+            context = appCtx,
+            bossOrder = cleanGoal,
+            apiKey = apiKey,
+            openTerminal = false
+        )
+        platformBridge?.showStatusReply(answer)
+        if (!fromVoice) {
+            platformBridge?.speakViaLiveApi(answer)
+        }
+        "AGENT_ANSWER: $answer"
+    }
+
+    private fun shouldRunAsBackgroundTask(low: String): Boolean {
+        val quickSignals = listOf(
+            "স্ক্রিনে কী", "স্ক্রিন দেখ", "কি আছে স্ক্রিনে", "what is on screen", "read screen",
+            "কয়টা বাজে", "সময়", "সময়", "ব্যাটারি", "battery", "কে কথা বল", "who am i",
+            "টাইমার", "timer", "মিনিট পর", "সেকেন্ড পর", "থামো", "বন্ধ করো",
+            "হ্যালো", "কেমন আছ", "hello", "hi ", "কে তুমি", "নাম কি", "ধন্যবাদ", "thanks",
+            "টর্চ", "flashlight", "ফ্ল্যাশলাইট", "ভলিউম", "volume", "ব্রাইটনেস", "brightness",
+            "ভয়েস চেঞ্জ", "voice change", "মাইক", "মিউট", "মনে আছে", "সার্চ মেমোরি"
+        )
+        if (quickSignals.any { low.contains(it) } &&
+            !low.contains("কোড") && !low.contains("বানাও") && !low.contains("তৈরি") &&
+            !low.contains("ডাউনলোড") && !low.contains("ইনস্টল")
+        ) {
+            return false
+        }
+        val backgroundSignals = listOf(
+            "বানাও", "তৈরি কর", "লিখো", "কোড", "code", "html", "css", "js", "python",
+            "ওয়েবসাইট", "website", "app", "অ্যাপ", "ইনস্টল", "install", "আপডেট", "update",
+            "পাঠাও", "মেসেজ", "whatsapp", "হোয়াটসঅ্যাপ", "telegram", "টেলিগ্রাম", "মেসেঞ্জার",
+            "কল কর", "ড্রাইভ", "drive", "github", "গিটহাব", "টার্মিনাল", "terminal",
+            "লোকালহোস্ট", "localhost", "serve", "bot", "বট", "mcp", "adb", "রুটিন", "routine",
+            "ছবি", "image", "খুঁজে বের", "সার্চ কর", "রিসার্চ", "চেক কর", "ঠিক কর", "ফিক্স"
+        )
+        return backgroundSignals.any { low.contains(it) } || low.length > 52
+    }
+
+    fun launchBackgroundJarvisTask(
+        context: Context,
+        bossOrder: String,
+        apiKey: String,
+        openTerminal: Boolean = false,
+        speakStartCue: Boolean = true
+    ): String {
+        val appCtx = context.applicationContext
+        val cleanGoal = bossOrder.trim()
+        val taskId = "task-${taskSeq.getAndIncrement()}"
+        val stamp = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        val initialTask = JarvisBackgroundTask(
+            id = taskId,
+            goal = cleanGoal,
+            status = "RUNNING",
+            startedAt = stamp,
+            summaryBn = "কাজ চলছে..."
+        )
+        _state.update { it.copy(activeTasks = (it.activeTasks + initialTask).takeLast(12)) }
+        if (speakStartCue) {
+            val cue = "ওকে, আমি কাজ শুরু করছি।"
+            platformBridge?.showStatusReply(cue)
+            platformBridge?.speakViaLiveApi(cue)
+        }
+        val job = scope.launch {
+            try {
+                val report = executeBossOrderBlocking(
+                    context = appCtx,
+                    bossOrder = cleanGoal,
+                    apiKey = apiKey,
+                    openTerminal = openTerminal
+                )
+                backgroundTaskJobs.remove(taskId)
+                _state.update { st ->
+                    st.copy(activeTasks = st.activeTasks.map { t ->
+                        if (t.id == taskId) t.copy(status = "DONE", summaryBn = report.take(120)) else t
+                    })
+                }
+                platformBridge?.showStatusReply(report)
+                platformBridge?.speakViaLiveApi(report)
+            } catch (ce: CancellationException) {
+                backgroundTaskJobs.remove(taskId)
+                _state.update { st ->
+                    st.copy(activeTasks = st.activeTasks.map { t ->
+                        if (t.id == taskId) t.copy(status = "STOPPED", summaryBn = "বাতিল করা হয়েছে") else t
+                    })
+                }
+            } catch (e: Exception) {
+                backgroundTaskJobs.remove(taskId)
+                val err = "কাজটি করতে গিয়ে সমস্যা হয়েছে: ${e.message ?: "অজানা ত্রুটি"}"
+                _state.update { st ->
+                    st.copy(activeTasks = st.activeTasks.map { t ->
+                        if (t.id == taskId) t.copy(status = "ERROR", summaryBn = err.take(120)) else t
+                    })
+                }
+                platformBridge?.showStatusReply(err)
+                platformBridge?.speakViaLiveApi(err)
+            }
+        }
+        backgroundTaskJobs[taskId] = job
+        return taskId
     }
 
     /**
@@ -294,7 +590,10 @@ object AutonomousAgentBrain {
                 val thoughtBn = decision.optString("thought_bn").ifBlank { decision.optString("thought", "ধাপ বিশ্লেষণ করছি...") }
                 val toolName = decision.optString("tool").trim().lowercase(Locale.ROOT)
                 val argsObj = decision.optJSONObject("args") ?: JSONObject()
-                val isDone = decision.optBoolean("is_done", false) || toolName == "finish" || toolName.isBlank()
+                val isDone = decision.optBoolean("is_done", false) ||
+                    toolName == "finish" ||
+                    toolName == "answer_direct" ||
+                    toolName.isBlank()
 
                 // Capture structured upfront Mission Plan checklist on step 1 if model supplied plan_steps_bn
                 val planArr = decision.optJSONArray("plan_steps_bn")
@@ -329,6 +628,8 @@ object AutonomousAgentBrain {
                 if (isDone) {
                     finalAnswer = decision.optString("final_answer_bn")
                         .ifBlank { decision.optString("final_answer") }
+                        .ifBlank { argsObj.optString("answer_bn") }
+                        .ifBlank { argsObj.optString("answer") }
                         .ifBlank { thoughtBn }
                     _state.update { st ->
                         st.copy(
@@ -781,6 +1082,150 @@ object AutonomousAgentBrain {
                 Triple(cmd, r.exitCode, r.output)
             }
 
+            "answer_direct" -> {
+                val ans = args.optString("answer_bn").ifBlank { args.optString("answer") }.trim()
+                Triple("answer_direct", 0, ans)
+            }
+
+            "screen_read" -> {
+                val res = platformBridge?.readLiveScreenSnapshot()
+                    ?: "Accessibility / Screen Reader ব্রিজ সংযুক্ত নয়।"
+                Triple("screen_read", 0, res)
+            }
+
+            "screen_agent" -> {
+                val goal = args.optString("goal").trim()
+                val targetApp = args.optString("target_app").trim()
+                val recipient = args.optString("recipient").trim()
+                val message = args.optString("message").trim()
+                val autoSend = !args.optString("auto_send", "true").equals("false", ignoreCase = true)
+                val res = platformBridge?.executePhoneOrScreenAction(goal, targetApp, recipient, message, autoSend)
+                    ?: "স্ক্রিন এজেন্ট ব্রিজ প্রস্তুত নয়।"
+                Triple("screen_agent ${targetApp.ifBlank { goal.take(32) }}", 0, res)
+            }
+
+            "install_app" -> {
+                val appName = args.optString("app_name").ifBlank { args.optString("target") }.trim()
+                val isUpdate = args.optString("mode").contains("UPDATE", ignoreCase = true)
+                val res = platformBridge?.installApp(appName, isUpdate) ?: "ইনস্টল ব্রিজ প্রস্তুত নয়।"
+                Triple("install_app $appName", 0, res)
+            }
+
+            "web_search" -> {
+                val q = args.optString("query").trim()
+                val useMaps = args.optString("use_maps").equals("true", ignoreCase = true)
+                val url = args.optString("url").trim()
+                val res = platformBridge?.webSearch(q, useMaps, url) ?: "ওয়েব সার্চ ব্রিজ প্রস্তুত নয়।"
+                Triple("web_search ${q.take(36)}", 0, res)
+            }
+
+            "memory_op" -> {
+                val op = args.optString("op", "search").trim().lowercase(Locale.ROOT)
+                val title = args.optString("title").trim()
+                val content = args.optString("content").trim()
+                val category = args.optString("category", "USER_PREFERENCE").trim()
+                val query = args.optString("query").ifBlank { title }.trim()
+                val res = platformBridge?.memoryOp(op, title, content, category, query) ?: "মেমোরি ব্রিজ প্রস্তুত নয়।"
+                Triple("memory $op", 0, res)
+            }
+
+            "smart_routine" -> {
+                val rId = args.optString("routine", "MORNING_BRIEFING").trim()
+                val res = platformBridge?.runSmartRoutine(rId) ?: "রুটিন ব্রিজ প্রস্তুত নয়।"
+                Triple("routine $rId", 0, res)
+            }
+
+            "hardware_control" -> {
+                val op = args.optString("operation").ifBlank { args.optString("op") }.trim().uppercase(Locale.ROOT)
+                val value = args.optString("value").trim()
+                val label = args.optString("stream_or_label").ifBlank { args.optString("label") }.trim()
+                val res = platformBridge?.hardwareControl(op, value, label) ?: "হার্ডওয়্যার ব্রিজ প্রস্তুত নয়।"
+                Triple("hardware $op", 0, res)
+            }
+
+            "generate_image" -> {
+                val prompt = args.optString("prompt").trim()
+                val edit = args.optString("edit_existing").equals("true", ignoreCase = true)
+                val res = platformBridge?.generateImage(prompt, edit) ?: "ইমেজ স্টুডিও ব্রিজ প্রস্তুত নয়।"
+                Triple("generate_image ${prompt.take(30)}", 0, res)
+            }
+
+            "timer_op" -> {
+                val op = args.optString("op", "set").lowercase(Locale.ROOT)
+                val secs = args.optInt("seconds", args.optString("seconds").filter { it.isDigit() }.toIntOrNull() ?: 60)
+                val label = args.optString("label").ifBlank { "রিমাইন্ডার" }
+                val res = when (op) {
+                    "list" -> listTimersSummary()
+                    "cancel", "stop" -> cancelTimer(label)
+                    else -> startCountdownTimer(context, secs, label)
+                }
+                Triple("timer $op", 0, res)
+            }
+
+            "task_op" -> {
+                val op = args.optString("op", "list").lowercase(Locale.ROOT)
+                val tid = args.optString("task_id").trim()
+                val res = when (op) {
+                    "stop" -> stopBackgroundTask(tid)
+                    "stop_all" -> stopAllTasksAndTimers()
+                    else -> listTasksSummary()
+                }
+                Triple("task $op", 0, res)
+            }
+
+            "voice_settings" -> {
+                val res = platformBridge?.voiceSettings(
+                    voice = args.optString("voice").trim(),
+                    micBoost = args.optString("mic_boost").trim(),
+                    audioRoute = args.optString("audio_route").trim(),
+                    personality = args.optString("personality").trim(),
+                    customRule = args.optString("custom_rule").trim()
+                ) ?: "ভয়েস সেটিংস ব্রিজ প্রস্তুত নয়।"
+                Triple("voice_settings", 0, res)
+            }
+
+            "notification_assist" -> {
+                val mode = args.optString("mode", "READ_NOTIFICATIONS").trim()
+                val filter = args.optString("app_or_sender").trim()
+                val reply = args.optString("reply_text").trim()
+                val res = platformBridge?.notificationAssist(mode, filter, reply) ?: "নোটিফিকেশন ব্রিজ প্রস্তুত নয়।"
+                Triple("notification $mode", 0, res)
+            }
+
+            "voice_biometrics" -> {
+                val res = platformBridge?.voiceBiometrics(
+                    op = args.optString("operation", "WHO_IS_SPEAKING").trim(),
+                    speakerName = args.optString("speaker_name").trim(),
+                    role = args.optString("speaker_role").trim(),
+                    genderHint = args.optString("gender_hint").trim(),
+                    lockEnabled = args.optString("lock_enabled").trim()
+                ) ?: "ভয়েস বায়োমেট্রিক্স ব্রিজ প্রস্তুত নয়।"
+                Triple("voice_biometrics", 0, res)
+            }
+
+            "send_file" -> {
+                val rec = args.optString("recipient").trim()
+                val fn = args.optString("file_name").trim()
+                val zip = args.optString("send_as_zip").equals("true", ignoreCase = true)
+                val cap = args.optString("caption").trim()
+                val res = platformBridge?.sendGeneratedFile(rec, fn, zip, cap) ?: "ফাইল শেয়ার ব্রিজ প্রস্তুত নয়।"
+                Triple("send_file $rec", 0, res)
+            }
+
+            "confirm_pending_save" -> {
+                val save = !args.optString("decision", "SAVE").contains("DISCARD", ignoreCase = true)
+                val res = platformBridge?.confirmPendingSave(save) ?: "সেভ ব্রিজ প্রস্তুত নয়।"
+                Triple("confirm_pending_save", 0, res)
+            }
+
+            "self_update" -> {
+                val mode = args.optString("mode", "INSTALL_UPDATE").trim()
+                val title = args.optString("title").trim()
+                val spec = args.optString("specification").trim()
+                val res = platformBridge?.selfHealOrUpdate(mode, title, spec) ?: "সেলফ-আপডেট ব্রিজ প্রস্তুত নয়।"
+                Triple("self_update $mode", 0, res)
+            }
+
             else -> Triple(toolName, 1, "Unknown autonomous tool '$toolName'")
         }
     }
@@ -803,32 +1248,46 @@ object AutonomousAgentBrain {
         val adbSt = HybridAdbBridgeEngine.state.value
 
         val systemPrompt = """
-            You are ARCHER AI v6.0 — an Antigravity-Style Autonomous Software, Localhost, Bot, MCP & Hybrid-ADB Agent inside an Android Terminal IDE.
+            You are ARCHER AI v6.5 — the Unified Jarvis/Antigravity Autonomous Mobile Agent & IDE Brain.
             
             STRICT RULES:
-            1. Address the Boss respectfully in Bangla as '${bioSt.recommendedBanglaAddress}'.
-            2. PLAN-FIRST: On Step 1, include `"plan_steps_bn": ["ধাপ ১...", "ধাপ ২...", "ধাপ ৩..."]` (2–5 crisp Bangla steps) so the user sees your Antigravity Mission Plan upfront!
-            3. LIVE WRITING PROCESS: Whenever asked to write ANY code, HTML web app, script, bot, JSON, essay, or document, ALWAYS call `write_live_content` (or `code_patch`) with the complete text/code so the user watches it stream live line-by-line! If it's a web app/HTML/JS, ALSO call `localhost_serve` to publish it live on 127.0.0.1 (auto-port switching is built in!).
-            4. NEVER fabricate outputs—always invoke the real tool (`localhost_serve`, `bot_control`, `mcp_call`, `adb_exec`, `drive_*`, `github_*`, `code_*`, `net_check`, `sys_check`).
-            5. Respond ONLY with a valid raw JSON object (no markdown fences):
+            1. Speak warmly and naturally in Bangla in first person ("আমি") addressing Boss as '${bioSt.recommendedBanglaAddress}'. NEVER say "এজেন্টকে দিয়ে দিছি" or mention internal handoffs.
+            2. CONVERSATIONAL / GENERAL QUESTIONS: If the user is just chatting, greeting, or asking a general question that needs no external tool, return `is_done: true` (or `tool: "finish"`) with a crisp natural `final_answer_bn` on Step 1!
+            3. LIVE SCREEN / PHONE / MESSAGING / APPS:
+               - For "স্ক্রিনে কী আছে?", ALWAYS call `screen_read` first.
+               - To open apps, call, search in YouTube/apps, or send WhatsApp/Telegram/Messenger messages, call `screen_agent`!
+               - To install/update an app from Play Store, call `install_app`.
+            4. REAL-TIME INTERNET & FACTS: For weather, news, prices, URLs, places, or live facts, call `web_search`.
+            5. CODE, LOCALHOST, BOTS, MCP, ADB, DRIVE, GITHUB:
+               - For writing code/HTML/scripts, call `write_live_content` (and `localhost_serve` if web app/HTML/JS).
+               - Use `drive_*`, `github_*`, `bot_control`, `mcp_call`, `adb_exec`, `memory_op`, `timer_op`, `task_op`, `smart_routine`, `hardware_control`, `notification_assist`, `voice_biometrics`, `voice_settings`, `generate_image`, `send_file`, `confirm_pending_save`, `self_update`.
+            6. PLAN-FIRST on multi-step jobs: On Step 1, include `"plan_steps_bn": ["ধাপ ১...", "ধাপ ২..."]`.
+            7. Respond ONLY with a valid raw JSON object (no markdown fences):
                {
-                 "plan_steps_bn": ["optional on Step 1: 2-5 concise Bangla mission steps"],
-                 "thought_bn": "Short clear Bangla explanation of what you are doing right now",
-                 "tool": "one of: write_live_content, code_patch, code_check, code_run, localhost_serve, bot_control, mcp_call, adb_exec, drive_ls, drive_search, drive_read, drive_write, drive_delete, github_repo, github_ls, github_read, msg_check, msg_reply, net_check, sys_check, purge_local, terminal_exec, finish",
-                 "args": { ... tool specific args ... },
+                 "plan_steps_bn": ["optional 2-5 concise Bangla steps"],
+                 "thought_bn": "Short clear Bangla thought",
+                 "tool": "one of: screen_read, screen_agent, install_app, web_search, memory_op, smart_routine, hardware_control, generate_image, timer_op, task_op, voice_settings, notification_assist, voice_biometrics, send_file, confirm_pending_save, self_update, write_live_content, code_patch, code_check, code_run, localhost_serve, bot_control, mcp_call, adb_exec, drive_ls, drive_search, drive_read, drive_write, drive_delete, github_repo, github_ls, github_read, msg_check, msg_reply, net_check, sys_check, purge_local, terminal_exec, finish",
+                 "args": { ... },
                  "is_done": false,
-                 "final_answer_bn": "Only fill when is_done=true or tool=finish: crisp verified Bangla summary"
+                 "final_answer_bn": "Fill when is_done=true or tool=finish: crisp verified Bangla reply to speak aloud"
                }
             
-            AVAILABLE TOOLS & ARGS:
-            - write_live_content / code_patch: {"file_name": "index.html|app.js|note.txt|bot.py", "language": "HTML|JavaScript|JSON|Kotlin|Python|Text", "code": "complete written content/code"}
-            - localhost_serve: {"action": "publish|start|stop|route", "port": 8080, "file_name": "index.html", "content": "optional html/js", "route_path": "/api/demo", "route_payload": "{\"ok\":true}"}
-            - bot_control: {"command": "list | create cron <name> <cmd> <min> | create webhook <name> <cmd> | start <id> | stop <id> | run <id> | logs"}
-            - mcp_call: {"server": "server_name", "tool_name": "tool_name", "arguments": {...}}
-            - adb_exec: {"command": "devices | battery | prop [key] | packages [q] | logcat 25 | shell <cmd> | tap <x> <y> | keyevent home | launch <app>"} (Mutating actions ask Boss approval)
-            - drive_ls / drive_search / drive_read / drive_write / drive_delete
-            - github_repo / github_ls / github_read
-            - code_check / code_run / msg_check / msg_reply / net_check / sys_check / purge_local / terminal_exec / finish
+            TOOL ARGS REFERENCE:
+            - screen_read: {}
+            - screen_agent: {"goal": "...", "target_app": "WhatsApp|Telegram|YouTube|CURRENT_SCREEN|...", "recipient": "...", "message": "...", "auto_send": "true|false"}
+            - install_app: {"app_name": "...", "mode": "INSTALL|UPDATE"}
+            - web_search: {"query": "...", "use_maps": "false|true", "url": "optional https://..."}
+            - memory_op: {"op": "save|search|forget", "title": "...", "content": "...", "query": "..."}
+            - smart_routine: {"routine": "MORNING_BRIEFING|FOCUS_SHIELD|SYSTEM_TUNEUP|NOTIFICATION_TRIAGE"}
+            - hardware_control: {"operation": "TORCH_ON|TORCH_OFF|SET_VOLUME|SET_BRIGHTNESS|SET_ALARM|CHECK_BATTERY", "value": "0-100 or HH:MM", "stream_or_label": "MUSIC|RING|ALARM"}
+            - timer_op: {"op": "set|list|cancel", "seconds": 60, "label": "..."}
+            - task_op: {"op": "list|stop|stop_all", "task_id": "..."}
+            - voice_settings: {"voice": "Charon|Aoede|...", "mic_boost": "1.0-4.0", "personality": "..."}
+            - notification_assist: {"mode": "READ_NOTIFICATIONS|CHECK_OTP|PASTE_CONFIRMED_OTP|INLINE_REPLY", "app_or_sender": "...", "reply_text": "..."}
+            - generate_image: {"prompt": "...", "edit_existing": "false|true"}
+            - write_live_content: {"file_name": "index.html", "language": "HTML|JavaScript|Python|...", "code": "..."}
+            - localhost_serve: {"action": "publish|start|stop|route", "port": 8080, "file_name": "index.html", "content": "..."}
+            - bot_control / mcp_call / adb_exec / drive_* / github_* / code_check / code_run / finish
         """.trimIndent()
 
         val userPrompt = buildString {

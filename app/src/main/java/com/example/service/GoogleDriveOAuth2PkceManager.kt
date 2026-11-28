@@ -325,60 +325,75 @@ object GoogleDriveOAuth2PkceManager {
         onResult: (TokenExchangeResult) -> Unit
     ) {
         try {
-            val client = serverSocket.accept()
-            client.use { sock ->
-                sock.soTimeout = 10_000
-                val reader = BufferedReader(InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8))
-                val requestLine = reader.readLine().orEmpty()
-                // Drain remaining request headers safely (bounded)
-                var headerLines = 0
-                while (headerLines < 40) {
-                    val line = reader.readLine()
-                    if (line.isNullOrEmpty()) break
-                    headerLines++
-                }
-
-                val pathWithQuery = requestLine.split(" ").getOrNull(1).orEmpty()
-                val query = pathWithQuery.substringAfter("?", "")
-                val params = parseQueryParams(query)
-                val error = params["error"].orEmpty()
-                val errorDesc = params["error_description"].orEmpty()
-                val code = params["code"].orEmpty()
-                val receivedState = params["state"].orEmpty()
-
-                val isSuccessRedirect = error.isBlank() && code.isNotBlank()
-                val htmlBody = buildLoopbackReturnHtml(isSuccess = isSuccessRedirect)
-                val bodyBytes = htmlBody.toByteArray(StandardCharsets.UTF_8)
-                val httpResponse = buildString {
-                    append("HTTP/1.1 200 OK\r\n")
-                    append("Content-Type: text/html; charset=UTF-8\r\n")
-                    append("Content-Length: ").append(bodyBytes.size).append("\r\n")
-                    append("Cache-Control: no-store\r\n")
-                    append("Connection: close\r\n\r\n")
-                }
-                val out = sock.getOutputStream()
-                out.write(httpResponse.toByteArray(StandardCharsets.UTF_8))
-                out.write(bodyBytes)
-                out.flush()
-
-                val result = when {
-                    error.isNotBlank() -> {
-                        clearPendingAuthSession()
-                        classifyOAuthError(error, errorDesc)
+            val deadlineMs = System.currentTimeMillis() + LOOPBACK_TIMEOUT_MS
+            while (System.currentTimeMillis() < deadlineMs && !serverSocket.isClosed) {
+                val client = serverSocket.accept()
+                var handledFinalCallback = false
+                client.use { sock ->
+                    sock.soTimeout = 10_000
+                    val reader = BufferedReader(InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8))
+                    val requestLine = reader.readLine().orEmpty()
+                    var headerLines = 0
+                    while (headerLines < 40) {
+                        val line = reader.readLine()
+                        if (line.isNullOrEmpty()) break
+                        headerLines++
                     }
-                    code.isBlank() -> {
-                        clearPendingAuthSession()
-                        TokenExchangeResult.Failure("missing_code", "Google থেকে authorization code পাওয়া যায়নি।")
+
+                    val pathWithQuery = requestLine.split(" ").getOrNull(1).orEmpty()
+                    val pathOnly = pathWithQuery.substringBefore("?")
+                    val query = pathWithQuery.substringAfter("?", "")
+                    val params = parseQueryParams(query)
+                    val error = params["error"].orEmpty()
+                    val errorDesc = params["error_description"].orEmpty()
+                    val code = params["code"].orEmpty()
+                    val receivedState = params["state"].orEmpty()
+
+                    // Ignore browser pre-connect empty sockets or /favicon.ico requests without killing the listener
+                    if (requestLine.isBlank() || pathOnly == "/favicon.ico" || (error.isBlank() && code.isBlank())) {
+                        val emptyResp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+                        runCatching {
+                            sock.getOutputStream().apply {
+                                write(emptyResp.toByteArray(StandardCharsets.UTF_8))
+                                flush()
+                            }
+                        }
+                        return@use
                     }
-                    else -> validateStateAndExchangeCode(ctx, code, receivedState)
+
+                    handledFinalCallback = true
+                    val isSuccessRedirect = error.isBlank() && code.isNotBlank()
+                    val htmlBody = buildLoopbackReturnHtml(isSuccess = isSuccessRedirect)
+                    val bodyBytes = htmlBody.toByteArray(StandardCharsets.UTF_8)
+                    val httpResponse = buildString {
+                        append("HTTP/1.1 200 OK\r\n")
+                        append("Content-Type: text/html; charset=UTF-8\r\n")
+                        append("Content-Length: ").append(bodyBytes.size).append("\r\n")
+                        append("Cache-Control: no-store\r\n")
+                        append("Connection: close\r\n\r\n")
+                    }
+                    val out = sock.getOutputStream()
+                    out.write(httpResponse.toByteArray(StandardCharsets.UTF_8))
+                    out.write(bodyBytes)
+                    out.flush()
+
+                    val result = when {
+                        error.isNotBlank() -> {
+                            clearPendingAuthSession()
+                            classifyOAuthError(error, errorDesc)
+                        }
+                        else -> validateStateAndExchangeCode(ctx, code, receivedState)
+                    }
+                    onResult(result)
                 }
-                onResult(result)
+                if (handledFinalCallback) return
             }
+            clearPendingAuthSession()
+            onResult(TokenExchangeResult.Failure("timeout", "ব্রাউজারে অনুমতি দেওয়ার সময় শেষ হয়ে গেছে — আবার চেষ্টা করুন।"))
         } catch (_: SocketTimeoutException) {
             clearPendingAuthSession()
             onResult(TokenExchangeResult.Failure("timeout", "ব্রাউজারে অনুমতি দেওয়ার সময় শেষ হয়ে গেছে — আবার চেষ্টা করুন।"))
         } catch (e: IOException) {
-            // Expected if socket was explicitly closed when cancelled or replaced
             if (!serverSocket.isClosed) {
                 clearPendingAuthSession()
                 onResult(TokenExchangeResult.NetworkError(e.message.orEmpty()))
