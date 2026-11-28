@@ -692,7 +692,7 @@ fun AgentCommandScreen(
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Text(
-                                    text = "rclone-এর মতোই ব্রাউজারে Google-এর এক-পাতার স্ক্রিনে Continue চাপলেই সরাসরি Archer AI-তে ফিরে আসবে এবং Encrypted Refresh Token দিয়ে স্থায়ী অটো-লগইন ও `/AI_OS_Memory` ব্রেইন সিঙ্ক চালু থাকবে। ব্রাউজার না পারলে Play Services অটো-ব্যাকআপ হিসেবে কাজ করবে।",
+                                    text = "এক-ট্যাপে Google Drive কানেক্ট হলে `/AI_OS_Memory` ফোল্ডারে আপনার সব মেমোরি, চ্যাট ও ফাইল স্থায়ীভাবে অটো-সিঙ্ক হবে। কাস্টম Desktop OAuth Client ID সেভ করলে ঠিক rclone-এর মতো ব্রাউজার (`127.0.0.1`) দিয়ে কানেক্ট হবে; আর সেট না থাকলে সরাসরি Google-এর নিজস্ব এক-ট্যাপ লগইন কাজ করবে (কোনো Error 400 ছাড়াই)।",
                                     color = Color(0xFFD7F7EA),
                                     fontSize = 11.sp,
                                     lineHeight = 15.sp
@@ -702,7 +702,7 @@ fun AgentCommandScreen(
                                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Button(
                                         onClick = {
-                                            com.example.service.GoogleDriveMemorySyncService.startBrowserOAuth2Authorization(
+                                            com.example.service.GoogleDriveMemorySyncService.startPlayServicesDriveAuthorization(
                                                 context = context,
                                                 onStatusSpoken = onSpeakText
                                             )
@@ -714,10 +714,10 @@ fun AgentCommandScreen(
                                         ),
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .testTag("drive_dialog_browser_oauth2_button")
+                                            .testTag("drive_dialog_play_services_backup_button")
                                     ) {
                                         Text(
-                                            text = "🌐 Browser OAuth2 Connect (rclone স্টাইল)",
+                                            text = "☁️ সরাসরি Google কানেক্ট (Error 400 ছাড়া)",
                                             fontWeight = FontWeight.ExtraBold,
                                             fontSize = 11.5.sp
                                         )
@@ -725,22 +725,60 @@ fun AgentCommandScreen(
 
                                     OutlinedButton(
                                         onClick = {
-                                            com.example.service.GoogleDriveMemorySyncService.startPlayServicesDriveAuthorization(
-                                                context = context,
-                                                onStatusSpoken = onSpeakText
-                                            )
-                                            showDriveApiSetupDialog = false
+                                            if (driveSyncState.hasCustomOAuthClient) {
+                                                com.example.service.GoogleDriveMemorySyncService.startBrowserOAuth2Authorization(
+                                                    context = context,
+                                                    onStatusSpoken = onSpeakText
+                                                )
+                                                showDriveApiSetupDialog = false
+                                            } else {
+                                                showCustomClientEditor = true
+                                                android.widget.Toast.makeText(
+                                                    context,
+                                                    "rclone ব্রাউজার মোডের জন্য নিচে Desktop Client ID দিন অথবা Cloud Console-এ Custom URI চালু করুন",
+                                                    android.widget.Toast.LENGTH_LONG
+                                                ).show()
+                                            }
                                         },
                                         border = BorderStroke(1.dp, CyberCyan.copy(alpha = 0.85f)),
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .testTag("drive_dialog_play_services_backup_button")
+                                            .testTag("drive_dialog_browser_oauth2_button")
                                     ) {
                                         Text(
-                                            text = "🛡️ Play Services ব্যাকআপ কানেক্ট",
+                                            text = if (driveSyncState.hasCustomOAuthClient) {
+                                                "🌐 Browser OAuth2 Connect (rclone 127.0.0.1 ✓)"
+                                            } else {
+                                                "🌐 Browser OAuth2 (rclone মোড সেটআপ)"
+                                            },
                                             color = CyberCyan,
                                             fontWeight = FontWeight.Bold,
                                             fontSize = 11.sp
+                                        )
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = {
+                                            runCatching {
+                                                val consoleIntent = Intent(
+                                                    Intent.ACTION_VIEW,
+                                                    android.net.Uri.parse("https://console.cloud.google.com/apis/credentials?project=gen-lang-client-0535192132")
+                                                ).apply {
+                                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                }
+                                                context.startActivity(consoleIntent)
+                                            }
+                                        },
+                                        border = BorderStroke(1.dp, Color(0xFFFBBF24).copy(alpha = 0.7f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("drive_dialog_open_gcp_console_button")
+                                    ) {
+                                        Text(
+                                            text = "🔑 Google Cloud Console খুলুন (Desktop Client / Custom URI)",
+                                            color = Color(0xFFFBBF24),
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 10.sp
                                         )
                                     }
                                 }

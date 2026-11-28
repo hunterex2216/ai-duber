@@ -604,7 +604,11 @@ object GoogleDriveMemorySyncService {
 
     /**
      * Unified 1-Tap Connect entry point.
-     * Uses rclone-style Browser OAuth 2.0 + PKCE (S256) as Primary, with seamless Play Services automatic fallback.
+     * Smart Dual-Engine routing (prevents Google `Error 400: invalid_request` when Custom URI Scheme is disabled in GCP):
+     * 1. Encrypted OAuth2 `refresh_token` present -> silent 0-tap auto-reconnect.
+     * 2. Custom Desktop OAuth Client ID configured -> exact rclone Browser OAuth 2.0 (`127.0.0.1` loopback).
+     * 3. Default out-of-the-box -> Google Play Services Native One-Tap Authorization (`Identity.getAuthorizationClient`),
+     *    which works immediately with the built-in Android OAuth client without requiring GCP Custom URI Scheme toggle.
      */
     fun startDirectDriveAuthorization(
         context: Context,
@@ -617,7 +621,7 @@ object GoogleDriveMemorySyncService {
             triggerFullSyncFromUi(appCtx, onStatusSpoken)
             return
         }
-        // Fast silent path if we already hold a Keystore-encrypted permanent refresh_token
+        // 1. Fast silent path if we already hold a Keystore-encrypted permanent refresh_token
         if (GoogleDriveOAuth2PkceManager.hasRefreshToken(appCtx)) {
             authInProgress = true
             _state.update {
@@ -651,15 +655,25 @@ object GoogleDriveMemorySyncService {
                         }
                     }
                     else -> {
-                        startBrowserOAuth2Authorization(appCtx, onStatusSpoken)
+                        if (GoogleDriveOAuth2PkceManager.hasCustomOAuthClient(appCtx)) {
+                            startBrowserOAuth2Authorization(appCtx, onStatusSpoken)
+                        } else {
+                            startPlayServicesDriveAuthorization(appCtx, onStatusSpoken)
+                        }
                     }
                 }
             }
             return
         }
 
-        // Primary flow: Clean rclone-style Browser OAuth 2.0 PKCE screen
-        startBrowserOAuth2Authorization(appCtx, onStatusSpoken)
+        // 2. If user configured a Custom Desktop OAuth Client ID -> exact rclone Browser OAuth2 (127.0.0.1 loopback)
+        if (GoogleDriveOAuth2PkceManager.hasCustomOAuthClient(appCtx)) {
+            startBrowserOAuth2Authorization(appCtx, onStatusSpoken)
+            return
+        }
+
+        // 3. Out-of-the-box reliable path -> Google Play Services Native One-Tap Authorization (zero Error 400!)
+        startPlayServicesDriveAuthorization(appCtx, onStatusSpoken)
     }
 
     /**
@@ -939,7 +953,7 @@ object GoogleDriveMemorySyncService {
         }
         prefs(appCtx).edit().putString(KEY_LINKED_EMAIL, picked).apply()
         authInProgress = true
-        startBrowserOAuth2Authorization(appCtx, onStatusSpoken)
+        startDirectDriveAuthorization(appCtx, onStatusSpoken)
     }
 
     @Suppress("DEPRECATION")

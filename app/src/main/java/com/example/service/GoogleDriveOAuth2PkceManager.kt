@@ -273,8 +273,14 @@ object GoogleDriveOAuth2PkceManager {
             append("&code_challenge=").append(urlEnc(codeChallenge))
             append("&code_challenge_method=S256")
             append("&state=").append(urlEnc(stateToken))
-            append("&access_type=offline")
-            append("&prompt=").append(urlEnc("consent select_account"))
+            if (useLoopback) {
+                // Exact rclone Desktop OAuth2 parameters (http://127.0.0.1:<port>)
+                append("&access_type=offline")
+                append("&prompt=consent")
+            } else {
+                // Google Android OAuth2 custom-URI client spec (refresh token returned natively via code exchange)
+                append("&prompt=select_account")
+            }
             if (loginHintEmail.contains("@")) {
                 append("&login_hint=").append(urlEnc(loginHintEmail.trim()))
             }
