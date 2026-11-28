@@ -198,6 +198,19 @@ class MultimodalLiveService(
     @Volatile private var micSensitivityBoost: Float = 2.8f
     @Volatile private var lastRmsUiUpdateAtMs: Long = 0L
     @Volatile private var totalStreamedAudioPackets: Int = 0
+    private var mcpBridgeJob: Job? = null
+
+    init {
+        MultimodalAgentBridge.attachLiveService(context, this)
+        scope.launch { ArcherMultimodalMcpServer.start(context) }
+        mcpBridgeJob = scope.launch {
+            MultimodalAgentBridge.commands.collect { cmd ->
+                when (cmd) {
+                    is MultimodalBridgeCommand.Speak -> handleMcpBridgeSpeakCommand(cmd)
+                }
+            }
+        }
+    }
 
     fun setToolCallHandler(handler: suspend (String) -> String) {
         toolCallHandler = handler
@@ -876,6 +889,7 @@ class MultimodalLiveService(
     }
 
     fun startLiveSession(customApiKey: String) {
+        scope.launch { ArcherMultimodalMcpServer.start(context) }
         LiveKeepAliveService.start(context)
         ExternalMicArbiter.init(context)
         ExternalMicArbiter.setGeminiLiveOwningMic(true)
@@ -1622,6 +1636,7 @@ class MultimodalLiveService(
                 VoiceBiometricsEngine.onUserTranscriptReceived(context, fullUserText)
                 if (!isVoiceMatchEnrolling) {
                     onUserTranscript(fullUserText)
+                    MultimodalAgentBridge.onUserPartialTranscript(fullUserText)
                     checkIfUserAskedForScreenShare(fullUserText)
                     checkIfUserAskedForPowerOff(fullUserText)
                 }
@@ -1671,6 +1686,7 @@ class MultimodalLiveService(
                 modelTurnBuf.setLength(0)
                 if (finalUser.isNotBlank()) {
                     VoiceBiometricsEngine.onUserTranscriptReceived(context, finalUser)
+                    MultimodalAgentBridge.onUserFinalTranscript(finalUser)
                     if (!isVoiceMatchEnrolling) {
                         onUserTurnCompleteForMemory?.invoke(finalUser, finalModel)
                     }
@@ -2128,7 +2144,59 @@ class MultimodalLiveService(
         return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
     }
 
+    internal suspend fun ensureLiveReadyForMcpBridge(unmuteMic: Boolean = false): Boolean {
+        if (!_state.value.isLiveActive) {
+            startLiveSession(_state.value.exportConfig.customUserApiKey)
+        } else if (!_state.value.isWebSocketConnected || !setupDone) {
+            connectDirectBidiWebSocketIfPossible()
+        }
+        val deadline = System.currentTimeMillis() + 4500L
+        while (System.currentTimeMillis() < deadline) {
+            if (_state.value.isWebSocketConnected && setupDone) {
+                if (unmuteMic && _state.value.isMicMuted) {
+                    _state.value = _state.value.copy(isMicMuted = false)
+                    if (audioRecordPumpJob == null || audioRecordPumpJob?.isActive != true) {
+                        startRealTimeAudioRecordPump()
+                    }
+                }
+                return true
+            }
+            delay(150L)
+        }
+        return _state.value.isWebSocketConnected && setupDone
+    }
+
+    private suspend fun handleMcpBridgeSpeakCommand(cmd: MultimodalBridgeCommand.Speak) {
+        val ready = ensureLiveReadyForMcpBridge(unmuteMic = cmd.keepListeningOpen)
+        if (!ready) {
+            cmd.ack.complete(false)
+            return
+        }
+        if (_state.value.isSpeakerMuted) {
+            _state.value = _state.value.copy(isSpeakerMuted = false)
+        }
+        val prompt = buildString {
+            append("[ANTIGRAVITY_MCP_SPEAK_INSTRUCTION — SPEAK THE MESSAGE BELOW NATURALLY ALOUD IN BANGLA/ENGLISH WITHOUT EXTRA PREAMBLE OR TOOL CALLS")
+            if (cmd.keepListeningOpen) {
+                append(", THEN PAUSE AND LISTEN FOR THE USER'S SPOKEN REPLY")
+            }
+            append("]: ")
+            append(cmd.message)
+        }
+        sendClientContentTurnOverWs(prompt)
+        cmd.ack.complete(true)
+    }
+
+    fun onDestroy() {
+        release()
+    }
+
     fun release() {
+        mcpBridgeJob?.cancel()
+        mcpBridgeJob = null
+        MultimodalAgentBridge.detachLiveService(this)
+        MultimodalAgentBridge.shutdownFallbackTts()
+        ArcherMultimodalMcpServer.stop()
         stopLiveSession()
         synchronized(audioTrackLock) {
             try {

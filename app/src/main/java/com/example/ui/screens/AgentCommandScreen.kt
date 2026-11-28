@@ -518,6 +518,139 @@ fun AgentCommandScreen(
                     )
                 }
 
+                // 7b. Compact Antigravity Multimodal MCP Bridge Status Badge (127.0.0.1:1236)
+                val mcpServerState by com.example.service.ArcherMultimodalMcpServer.state.collectAsState()
+                var mcpCopyToast by remember { mutableStateOf("") }
+                androidx.compose.runtime.LaunchedEffect(mcpCopyToast) {
+                    if (mcpCopyToast.isNotBlank()) {
+                        kotlinx.coroutines.delay(2400L)
+                        mcpCopyToast = ""
+                    }
+                }
+                val mcpDotColor = if (mcpServerState.isRunning) MatrixGreen else Color(0xFF7D8B84)
+                val mcpBorderColor = if (mcpServerState.isRunning) {
+                    MatrixGreen.copy(alpha = 0.48f)
+                } else {
+                    Color(0xFF7D8B84).copy(alpha = 0.35f)
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(
+                            Modifier.padding(vertical = 0.dp)
+                        )
+                        .height(48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF05110B))
+                        .border(1.dp, mcpBorderColor, RoundedCornerShape(10.dp))
+                        .clickable {
+                            val token = com.example.service.ArcherMultimodalMcpServer.getOrCreateBearerToken(context)
+                            val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                            cm?.setPrimaryClip(
+                                android.content.ClipData.newPlainText(
+                                    "Antigravity MCP Config",
+                                    "URL: http://${mcpServerState.host}:${mcpServerState.port}/mcp\nAuthorization: Bearer $token"
+                                )
+                            )
+                            mcpCopyToast = "URL + Token copied"
+                        }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .testTag("antigravity_mcp_status_badge"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(mcpDotColor)
+                        )
+                        Column {
+                            Text(
+                                text = "Antigravity MCP: ${mcpServerState.host}:${mcpServerState.port}",
+                                color = if (mcpServerState.isRunning) MatrixGreen else Color(0xFF9AA8A1),
+                                fontSize = 10.8.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (mcpCopyToast.isNotBlank() || mcpServerState.isPortBusy) {
+                                Text(
+                                    text = if (mcpCopyToast.isNotBlank()) "✓ $mcpCopyToast" else "Port ${mcpServerState.port} busy",
+                                    color = if (mcpCopyToast.isNotBlank()) CyberCyan else Color(0xFFFFB74D),
+                                    fontSize = 9.2.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Surface(
+                            color = mcpDotColor.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(0.8.dp, mcpDotColor.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                    cm?.setPrimaryClip(
+                                        android.content.ClipData.newPlainText(
+                                            "Antigravity MCP URL",
+                                            "http://${mcpServerState.host}:${mcpServerState.port}/mcp"
+                                        )
+                                    )
+                                    mcpCopyToast = "URL copied"
+                                }
+                                .testTag("antigravity_mcp_copy_url_chip")
+                        ) {
+                            Text(
+                                text = "URL",
+                                color = mcpDotColor,
+                                fontSize = 9.2.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                            )
+                        }
+                        Surface(
+                            color = CyberCyan.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(0.8.dp, CyberCyan.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    val token = com.example.service.ArcherMultimodalMcpServer.getOrCreateBearerToken(context)
+                                    val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                    cm?.setPrimaryClip(
+                                        android.content.ClipData.newPlainText("Antigravity MCP Token", token)
+                                    )
+                                    mcpCopyToast = "Token copied"
+                                }
+                                .testTag("antigravity_mcp_copy_token_chip")
+                        ) {
+                            Text(
+                                text = "Token",
+                                color = CyberCyan,
+                                fontSize = 9.2.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+
                 // 8. One-Tap Permanent Google Drive Cloud Brain ('/AI_OS_Memory') & 100% Drive-Only Sync Card
                 val driveSyncState by com.example.service.GoogleDriveMemorySyncService.state.collectAsState()
                 var showDriveApiSetupDialog by remember { mutableStateOf(false) }
