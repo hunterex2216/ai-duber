@@ -147,7 +147,10 @@ class CubeWakeWordService : Service() {
                         startForeground(NOTIFICATION_ID, notification)
                     }
                 } catch (_: Exception) {
-                    // Fallback if microphone foreground permission not yet granted
+                    try {
+                        startForeground(NOTIFICATION_ID, notification)
+                    } catch (_: Exception) {
+                    }
                 }
             }
         }

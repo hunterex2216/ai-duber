@@ -66,12 +66,22 @@ object AppTaskRemovedShutdownBus {
 class LiveKeepAliveService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        promoteToForeground()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        promoteToForeground()
         if (intent?.action == ACTION_STOP) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
+        return START_NOT_STICKY
+    }
+
+    private fun promoteToForeground() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             nm.createNotificationChannel(NotificationChannel(CH, "Archer Live", NotificationManager.IMPORTANCE_LOW))
@@ -92,9 +102,11 @@ class LiveKeepAliveService : Service() {
                 startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
             } else startForeground(ID, n)
         } catch (_: Exception) {
-            stopSelf()
+            try {
+                startForeground(ID, n)
+            } catch (_: Exception) {
+            }
         }
-        return START_NOT_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
