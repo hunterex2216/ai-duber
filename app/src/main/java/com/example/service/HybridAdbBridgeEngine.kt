@@ -524,4 +524,46 @@ object HybridAdbBridgeEngine {
         gen.initialize(spec)
         gen.generateKeyPair()
     }.getOrNull()
+
+    fun saveLastWirelessTarget(context: Context, host: String, port: Int) {
+        context.getSharedPreferences("archer_adb_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putString("last_host", host.trim())
+            .putInt("last_port", port)
+            .apply()
+    }
+
+    suspend fun autoConnectLocalOrLastWireless(context: Context): Boolean = withContext(Dispatchers.IO) {
+        if (_state.value.isWirelessConnected && wirelessHost.isNotBlank() && wirelessPort > 0) {
+            return@withContext true
+        }
+        val prefs = context.getSharedPreferences("archer_adb_prefs", Context.MODE_PRIVATE)
+        val lastHost = prefs.getString("last_host", "").orEmpty().trim()
+        val lastPort = prefs.getInt("last_port", 0)
+        val candidates = buildList {
+            if (lastHost.isNotBlank() && lastPort in 1..65535) add(lastHost to lastPort)
+            add("127.0.0.1" to 5555)
+        }
+        for ((host, port) in candidates) {
+            val ok = runCatching {
+                Socket().use { s ->
+                    s.connect(InetSocketAddress(host, port), 1200)
+                }
+                true
+            }.getOrDefault(false)
+            if (ok) {
+                wirelessHost = host
+                wirelessPort = port
+                _state.update {
+                    it.copy(
+                        isWirelessConnected = true,
+                        wirelessTarget = "$host:$port",
+                        statusBn = "✅ Wireless ADB ($host:$port) সংযুক্ত"
+                    )
+                }
+                return@withContext true
+            }
+        }
+        false
+    }
 }

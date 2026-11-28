@@ -228,6 +228,8 @@ fun AgentCommandScreen(
     var typedCommand by rememberSaveable { mutableStateOf("") }
     var isDirectScreenAutoTypeMode by rememberSaveable { mutableStateOf(false) }
     var showQuickGeminiKeyDialog by rememberSaveable { mutableStateOf(false) }
+    var dismissedBrainGate by rememberSaveable { mutableStateOf(false) }
+    val driveState by com.example.service.GoogleDriveMemorySyncService.state.collectAsState()
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
 
@@ -1212,6 +1214,24 @@ fun AgentCommandScreen(
             )
         }
 
+        if (!dismissedBrainGate && (geminiApiKey.isBlank() || !driveState.isConnected)) {
+            StartupBrainOnboardingGate(
+                geminiApiKey = geminiApiKey,
+                isDriveConnected = driveState.isConnected,
+                driveEmail = driveState.linkedEmail,
+                driveStatus = driveState.lastSyncStatusBn,
+                onSaveGeminiKey = onSaveGeminiApiKey,
+                onConnectDrive = {
+                    com.example.service.GoogleDriveMemorySyncService.startDirectDriveAuthorization(context)
+                },
+                onOpenDriveSettings = {
+                    dismissedBrainGate = true
+                    onOpenModal(JarvisNodeModal.MEMORY_AND_IDS)
+                },
+                onEnterApp = { dismissedBrainGate = true }
+            )
+        }
+
         // Full-Screen Lock-Screen Wake HUD Overlay
         AnimatedVisibility(
             visible = sentinelState.isLockScreenHudMode,
@@ -1555,6 +1575,201 @@ private fun ArcherTopHeaderBar(
                 tint = Color(0xFF03180C),
                 modifier = Modifier.size(20.dp)
             )
+        }
+    }
+}
+
+@Composable
+private fun StartupBrainOnboardingGate(
+    geminiApiKey: String,
+    isDriveConnected: Boolean,
+    driveEmail: String,
+    driveStatus: String,
+    onSaveGeminiKey: (String) -> Unit,
+    onConnectDrive: () -> Unit,
+    onOpenDriveSettings: () -> Unit,
+    onEnterApp: () -> Unit
+) {
+    var keyDraft by rememberSaveable(geminiApiKey) { mutableStateOf(geminiApiKey) }
+    val bothReady = geminiApiKey.isNotBlank() && isDriveConnected
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xE6050912))
+            .padding(20.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            color = Color(0xFF0B1324),
+            border = BorderStroke(1.dp, Color(0xFF00E5FF).copy(alpha = 0.55f))
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "⚡ ARCHER AI BRAIN SETUP",
+                        color = Color(0xFF00E5FF),
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    TextButton(onClick = onEnterApp) {
+                        Text(
+                            text = if (bothReady) "প্রবেশ করুন →" else "পরে করব ✕",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+
+                Text(
+                    text = "অ্যাপের মূল ব্রেইন ও মেমোরি চালু করতে Google Drive এবং Gemini AI Key কানেক্ট করুন।",
+                    color = Color(0xFFCBD5E1),
+                    fontSize = 12.sp
+                )
+
+                // 1. Google Drive Memory Brain
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color(0xFF101C33),
+                    border = BorderStroke(
+                        1.dp,
+                        if (isDriveConnected) Color(0xFF22C55E) else Color(0xFF334155)
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = if (isDriveConnected) {
+                                "✅ Google Drive যুক্ত আছে ($driveEmail)"
+                            } else {
+                                "☁️ ১. Google Drive মেমোরি কানেক্ট করুন"
+                            },
+                            color = if (isDriveConnected) Color(0xFF4ADE80) else Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        if (driveStatus.isNotBlank()) {
+                            Text(
+                                text = driveStatus,
+                                color = Color(0xFF94A3B8),
+                                fontSize = 11.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = onConnectDrive,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color(0xFF00E5FF),
+                                    contentColor = Color(0xFF050912)
+                                ),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    text = if (isDriveConnected) "Sync Now" else "Connect Drive",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onOpenDriveSettings,
+                                border = BorderStroke(1.dp, Color(0xFF475569))
+                            ) {
+                                Text("Settings", color = Color(0xFFCBD5E1), fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+
+                // 2. Gemini AI Brain
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color(0xFF101C33),
+                    border = BorderStroke(
+                        1.dp,
+                        if (geminiApiKey.isNotBlank()) Color(0xFF22C55E) else Color(0xFF334155)
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = if (geminiApiKey.isNotBlank()) {
+                                "✅ Gemini AI Brain সক্রিয় আছে"
+                            } else {
+                                "🧠 ২. Gemini AI Key দিন"
+                            },
+                            color = if (geminiApiKey.isNotBlank()) Color(0xFF4ADE80) else Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        OutlinedTextField(
+                            value = keyDraft,
+                            onValueChange = { keyDraft = it },
+                            singleLine = true,
+                            placeholder = {
+                                Text(
+                                    "AIzaSy... / AQ...",
+                                    color = Color(0xFF64748B),
+                                    fontSize = 12.sp
+                                )
+                            },
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedTextColor = Color.White,
+                                unfocusedTextColor = Color.White,
+                                focusedBorderColor = Color(0xFF00E5FF),
+                                unfocusedBorderColor = Color(0xFF334155)
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Button(
+                            onClick = { onSaveGeminiKey(keyDraft.trim()) },
+                            enabled = keyDraft.trim().isNotBlank(),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFF38BDF8),
+                                contentColor = Color(0xFF050912)
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Save AI Key", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
+                Button(
+                    onClick = onEnterApp,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (bothReady) Color(0xFF22C55E) else Color(0xFF1E293B),
+                        contentColor = if (bothReady) Color(0xFF050912) else Color.White
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = if (bothReady) "🚀 ড্যাশবোর্ডে প্রবেশ করুন" else "অ্যাপে প্রবেশ করুন",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
         }
     }
 }
