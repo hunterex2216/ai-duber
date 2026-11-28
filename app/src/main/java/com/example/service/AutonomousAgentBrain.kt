@@ -397,7 +397,7 @@ object AutonomousAgentBrain {
             "লোকালহোস্ট", "localhost", "serve", "bot", "বট", "mcp", "adb", "রুটিন", "routine",
             "ছবি", "image", "খুঁজে বের", "সার্চ কর", "রিসার্চ", "চেক কর", "ঠিক কর", "ফিক্স"
         )
-        return backgroundSignals.any { low.contains(it) } || low.length > 52
+        return backgroundSignals.any { low.contains(it) } || low.length > 120
     }
 
     fun launchBackgroundJarvisTask(
