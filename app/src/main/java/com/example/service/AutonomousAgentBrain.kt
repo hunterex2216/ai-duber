@@ -51,11 +51,26 @@ data class PendingRiskApproval(
     val commandPreview: String
 )
 
+enum class MissionPlanStepStatus {
+    PENDING,
+    RUNNING,
+    DONE,
+    FAILED
+}
+
+data class MissionPlanStep(
+    val index: Int,
+    val titleBn: String,
+    val status: MissionPlanStepStatus = MissionPlanStepStatus.PENDING
+)
+
 data class AutonomousBrainState(
     val mode: AutonomousBrainMode = AutonomousBrainMode.STANDBY,
     val activeGoal: String = "",
     val currentStepIndex: Int = 0,
     val maxSteps: Int = 8,
+    val missionPlan: List<MissionPlanStep> = emptyList(),
+    val livePreviewUrl: String = "",
     val steps: List<AutonomousStepTrace> = emptyList(),
     val pendingApproval: PendingRiskApproval? = null,
     val finalReportBn: String = "",
@@ -207,6 +222,12 @@ object AutonomousAgentBrain {
             activeGoal = cleanGoal,
             currentStepIndex = 0,
             maxSteps = maxSteps,
+            missionPlan = listOf(
+                MissionPlanStep(1, "আদেশ বিশ্লেষণ ও Antigravity প্ল্যান তৈরি", MissionPlanStepStatus.RUNNING),
+                MissionPlanStep(2, "প্রয়োজনীয় কোড / টুল / সার্ভার প্রস্তুত করা", MissionPlanStepStatus.PENDING),
+                MissionPlanStep(3, "যাচাই ও চূড়ান্ত ফলাফল প্রদর্শন", MissionPlanStepStatus.PENDING)
+            ),
+            livePreviewUrl = "",
             steps = emptyList(),
             pendingApproval = null,
             finalReportBn = "",
@@ -214,10 +235,14 @@ object AutonomousAgentBrain {
             totalToolsExecuted = 0,
             isTerminalOverlayRequested = openTerminal
         )
+        AgentTerminalEngine.updateLiveWritePhase(
+            phase = LiveWritePhase.PLANNING,
+            statusDetailBn = "🧠 '$cleanGoal' — এর জন্য ধাপভিত্তিক প্ল্যান তৈরি হচ্ছে..."
+        )
 
         AgentTerminalEngine.appendLine(
             kind = TerminalLineKind.SYSTEM,
-            text = "🤖 [BOSS ORDER ACCEPTED] Autonomous ReAct Loop Started\n🎯 Goal: $cleanGoal",
+            text = "🤖 [ANTIGRAVITY AGENT STARTED]\n🎯 Goal: $cleanGoal",
             actor = "AGENT"
         )
 
@@ -271,6 +296,30 @@ object AutonomousAgentBrain {
                 val argsObj = decision.optJSONObject("args") ?: JSONObject()
                 val isDone = decision.optBoolean("is_done", false) || toolName == "finish" || toolName.isBlank()
 
+                // Capture structured upfront Mission Plan checklist on step 1 if model supplied plan_steps_bn
+                val planArr = decision.optJSONArray("plan_steps_bn")
+                if (step == 1 && planArr != null && planArr.length() > 0) {
+                    val dynamicPlan = buildList {
+                        for (i in 0 until planArr.length().coerceAtMost(6)) {
+                            val title = planArr.optString(i).trim()
+                            if (title.isNotBlank()) {
+                                add(
+                                    MissionPlanStep(
+                                        index = i + 1,
+                                        titleBn = title,
+                                        status = if (i == 0) MissionPlanStepStatus.RUNNING else MissionPlanStepStatus.PENDING
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    if (dynamicPlan.isNotEmpty()) {
+                        _state.update { it.copy(missionPlan = dynamicPlan) }
+                    }
+                } else {
+                    advanceMissionPlanRunning(step)
+                }
+
                 AgentTerminalEngine.appendLine(
                     kind = TerminalLineKind.THOUGHT,
                     text = "🧠 [Step $step/$maxSteps] $thoughtBn",
@@ -281,6 +330,17 @@ object AutonomousAgentBrain {
                     finalAnswer = decision.optString("final_answer_bn")
                         .ifBlank { decision.optString("final_answer") }
                         .ifBlank { thoughtBn }
+                    _state.update { st ->
+                        st.copy(
+                            missionPlan = st.missionPlan.map { p ->
+                                if (p.status != MissionPlanStepStatus.FAILED) p.copy(status = MissionPlanStepStatus.DONE) else p
+                            }
+                        )
+                    }
+                    AgentTerminalEngine.updateLiveWritePhase(
+                        phase = LiveWritePhase.DONE,
+                        statusDetailBn = "✅ সব ধাপ সম্পন্ন হয়েছে"
+                    )
                     break
                 }
 
@@ -402,6 +462,20 @@ object AutonomousAgentBrain {
                 "এজেন্ট ফোনের সব পুরোনো লোকাল ক্যাশ ও লোকাল ডাটাবেস মুছে 0 B করবে (ড্রাইভের ডাটা নিরাপদ থাকবে)।",
                 "drive purge-local"
             )
+            "adb_exec" -> {
+                val cmd = args.optString("command").trim()
+                val low = cmd.lowercase(Locale.ROOT)
+                val isMutating = low.startsWith("tap") || low.startsWith("swipe") || low.startsWith("input") ||
+                    low.startsWith("keyevent") || low.startsWith("launch") ||
+                    (low.startsWith("shell") && (low.contains("rm ") || low.contains("pm uninstall") || low.contains("reboot") || low.contains("settings put")))
+                if (isMutating) {
+                    Triple(
+                        "ADB ডিভাইস কন্ট্রোল অনুমতি",
+                        "এজেন্ট আপনার ডিভাইসে এই ADB কমান্ডটি চালাতে চায়: adb $cmd",
+                        "adb $cmd"
+                    )
+                } else null
+            }
             "terminal_exec" -> {
                 val raw = args.optString("command").lowercase(Locale.ROOT)
                 when {
@@ -415,10 +489,31 @@ object AutonomousAgentBrain {
                         "টার্মিনাল কমান্ড বাইরের মেসেজ রিপ্লাই পাঠাবে: $raw",
                         raw
                     )
+                    raw.startsWith("adb tap") || raw.startsWith("adb swipe") || raw.startsWith("adb input") || raw.startsWith("adb keyevent") -> Triple(
+                        "ADB ডিভাইস কন্ট্রোল অনুমতি",
+                        "টার্মিনাল কমান্ড ফোনে অ্যাকশন চালাবে: $raw",
+                        raw
+                    )
                     else -> null
                 }
             }
             else -> null
+        }
+    }
+
+    private fun advanceMissionPlanRunning(stepIndex: Int) {
+        _state.update { st ->
+            if (st.missionPlan.isEmpty()) return@update st
+            val targetIdx = (stepIndex - 1).coerceIn(0, st.missionPlan.lastIndex)
+            st.copy(
+                missionPlan = st.missionPlan.mapIndexed { idx, p ->
+                    when {
+                        idx < targetIdx && p.status != MissionPlanStepStatus.FAILED -> p.copy(status = MissionPlanStepStatus.DONE)
+                        idx == targetIdx -> p.copy(status = MissionPlanStepStatus.RUNNING)
+                        else -> p
+                    }
+                }
+            )
         }
     }
 
@@ -531,17 +626,33 @@ object AutonomousAgentBrain {
                 Triple(cmd, r.exitCode, r.output)
             }
 
-            "code_patch" -> {
+            "code_patch", "write_live_content" -> {
                 val fileName = args.optString("file_name").ifBlank {
-                    AgentTerminalEngine.state.value.activeFileName.ifBlank { "patched_code.js" }
+                    AgentTerminalEngine.state.value.activeFileName.ifBlank { "archer_output.html" }
                 }
                 val language = args.optString("language").trim()
-                val code = args.optString("code")
-                val cmd = "code patch $fileName (${code.lines().size} lines)"
+                val code = args.optString("code").ifBlank { args.optString("content") }
+                val cmd = "write $fileName (${code.lines().size} lines)"
                 AgentTerminalEngine.appendLine(TerminalLineKind.COMMAND, "agent@archer:~$ $cmd", actor = "AGENT")
-                AgentTerminalEngine.loadCodeIntoRamWorkspace(fileName, code, language)
+                // Stream live line-by-line so Boss sees the exact writing process in real time!
+                AgentTerminalEngine.streamWriteIntoWorkspace(
+                    fileName = fileName,
+                    content = code,
+                    languageHint = language,
+                    detailBn = "✍️ '$fileName' লাইন বাই লাইন লেখা চলছে..."
+                )
+                AgentTerminalEngine.updateLiveWritePhase(
+                    phase = LiveWritePhase.VERIFYING,
+                    targetFileName = fileName,
+                    statusDetailBn = "🔍 '$fileName' সিনট্যাক্স ও নিরাপত্তা অডিট চলছে..."
+                )
                 val audit = AgentTerminalEngine.checkCodeStatic(fileName, code, language)
-                val out = "⚡ Patched '$fileName' in RAM Workspace.\n${audit.second}"
+                AgentTerminalEngine.updateLiveWritePhase(
+                    phase = LiveWritePhase.DONE,
+                    targetFileName = fileName,
+                    statusDetailBn = "✅ '$fileName' লেখা ও অডিট সম্পন্ন (${code.lines().size} লাইন)"
+                )
+                val out = "⚡ Live-wrote '$fileName' (${code.lines().size} lines, ${code.length} chars).\n${audit.second}"
                 AgentTerminalEngine.appendLine(
                     if (audit.first == 0) TerminalLineKind.SUCCESS else TerminalLineKind.STDERR,
                     out,
@@ -549,6 +660,69 @@ object AutonomousAgentBrain {
                     exitCode = if (audit.first == 0) 0 else 1
                 )
                 Triple(cmd, if (audit.first == 0) 0 else 1, out)
+            }
+
+            "localhost_serve" -> {
+                val action = args.optString("action").ifBlank { "publish" }.lowercase(Locale.ROOT)
+                val port = args.optInt("port", LocalhostServerEngine.state.value.requestedPort)
+                val fileName = args.optString("file_name").ifBlank { AgentTerminalEngine.state.value.activeFileName.ifBlank { "index.html" } }
+                val content = args.optString("content")
+                val routePath = args.optString("route_path").trim()
+                val routePayload = args.optString("route_payload").trim()
+                AgentTerminalEngine.updateLiveWritePhase(
+                    phase = LiveWritePhase.SERVING,
+                    targetFileName = fileName,
+                    statusDetailBn = "🌐 লোকালহোস্ট (127.0.0.1) সার্ভার চালু ও পাবলিশ হচ্ছে..."
+                )
+                val (ec, out) = when (action) {
+                    "start" -> LocalhostServerEngine.startServer(context, port)
+                    "stop" -> LocalhostServerEngine.stopServer()
+                    "route" -> LocalhostServerEngine.registerCustomRoute(context, routePath, routePayload, autoStart = true)
+                    else -> {
+                        val finalBody = content.ifBlank { AgentTerminalEngine.state.value.activeCodeBuffer }
+                        if (finalBody.isBlank()) {
+                            LocalhostServerEngine.startServer(context, port)
+                        } else {
+                            if (content.isNotBlank()) {
+                                AgentTerminalEngine.streamWriteIntoWorkspace(fileName, finalBody)
+                            }
+                            if (!LocalhostServerEngine.state.value.isRunning) {
+                                LocalhostServerEngine.startServer(context, port)
+                            }
+                            val url = LocalhostServerEngine.publishFile(context, fileName, finalBody, setAsIndex = true, autoStartIfStopped = true)
+                            _state.update { it.copy(livePreviewUrl = url) }
+                            0 to "🚀 Published '$fileName' live at $url (${LocalhostServerEngine.state.value.portNoticeBn})"
+                        }
+                    }
+                }
+                if (LocalhostServerEngine.state.value.isRunning) {
+                    _state.update { it.copy(livePreviewUrl = LocalhostServerEngine.state.value.previewUrl) }
+                }
+                AgentTerminalEngine.updateLiveWritePhase(phase = LiveWritePhase.DONE, statusDetailBn = "✅ লোকালহোস্ট প্রস্তুত")
+                Triple("serve $action", ec, out)
+            }
+
+            "bot_control" -> {
+                val cmd = args.optString("command").ifBlank { "list" }.trim()
+                val r = AgentTerminalEngine.executeCommand(context, "bot $cmd", initiatedBy = "AGENT")
+                Triple("bot $cmd", r.exitCode, r.output)
+            }
+
+            "mcp_call" -> {
+                val server = args.optString("server").ifBlank { "archer-local" }.trim()
+                val tool = args.optString("tool_name").ifBlank { args.optString("tool") }.trim()
+                val toolArgsJson = args.optJSONObject("arguments")?.toString() ?: args.optString("arguments", "{}")
+                val cmd = "mcp call $server $tool"
+                AgentTerminalEngine.appendLine(TerminalLineKind.COMMAND, "agent@archer:~$ $cmd $toolArgsJson", actor = "AGENT")
+                val (ec, out) = McpToolConnectorEngine.callTool(context, server, tool, toolArgsJson)
+                AgentTerminalEngine.appendLine(if (ec == 0) TerminalLineKind.STDOUT else TerminalLineKind.STDERR, out, actor = "AGENT", exitCode = ec)
+                Triple(cmd, ec, out)
+            }
+
+            "adb_exec" -> {
+                val subCmd = args.optString("command").ifBlank { "devices" }.trim()
+                val r = AgentTerminalEngine.executeCommand(context, "adb $subCmd", initiatedBy = "AGENT")
+                Triple("adb $subCmd", r.exitCode, r.output)
             }
 
             "code_check" -> {
@@ -623,53 +797,53 @@ object AutonomousAgentBrain {
         val bioSt = VoiceBiometricsEngine.state.value
         val models = (GeminiModelResolver.cached?.brain.orEmpty().take(3) + FALLBACK_MODELS).distinct()
 
+        val localSt = LocalhostServerEngine.state.value
+        val botSt = LocalBotRunnerEngine.state.value
+        val mcpManifest = McpToolConnectorEngine.buildAgentMcpToolManifest()
+        val adbSt = HybridAdbBridgeEngine.state.value
+
         val systemPrompt = """
-            You are ARCHER AI v5.0 — a true Boss-Gated Autonomous ReAct Software & Operations Agent with your own built-in Terminal and 100% Google Drive-Only Cloud Brain.
+            You are ARCHER AI v6.0 — an Antigravity-Style Autonomous Software, Localhost, Bot, MCP & Hybrid-ADB Agent inside an Android Terminal IDE.
             
             STRICT RULES:
-            1. You ONLY act on the Boss's explicit order. Address the Boss respectfully in Bangla as '${bioSt.recommendedBanglaAddress}'.
-            2. Plan and execute real tools step-by-step using your built-in Terminal. NEVER fabricate file contents, code outputs, or messages—ALWAYS call the real tool first and inspect the observation!
-            3. If `code_check` or `code_run` returns errors (EXIT_CODE != 0), self-correct by calling `code_patch` with the fixed code, then re-verify with `code_check` / `code_run`, and save the fixed code to Google Drive (`drive_write`).
-            4. 100% Google Drive-Only policy: NEVER store data locally on the phone. Always use `drive_write` (saves directly from RAM to Google Drive).
-            5. Respond ONLY with a valid raw JSON object (no markdown fences) matching this exact schema:
+            1. Address the Boss respectfully in Bangla as '${bioSt.recommendedBanglaAddress}'.
+            2. PLAN-FIRST: On Step 1, include `"plan_steps_bn": ["ধাপ ১...", "ধাপ ২...", "ধাপ ৩..."]` (2–5 crisp Bangla steps) so the user sees your Antigravity Mission Plan upfront!
+            3. LIVE WRITING PROCESS: Whenever asked to write ANY code, HTML web app, script, bot, JSON, essay, or document, ALWAYS call `write_live_content` (or `code_patch`) with the complete text/code so the user watches it stream live line-by-line! If it's a web app/HTML/JS, ALSO call `localhost_serve` to publish it live on 127.0.0.1 (auto-port switching is built in!).
+            4. NEVER fabricate outputs—always invoke the real tool (`localhost_serve`, `bot_control`, `mcp_call`, `adb_exec`, `drive_*`, `github_*`, `code_*`, `net_check`, `sys_check`).
+            5. Respond ONLY with a valid raw JSON object (no markdown fences):
                {
-                 "thought_bn": "Short clear Bangla explanation of what you are reasoning/doing in this step",
-                 "tool": "one of: drive_ls, drive_search, drive_read, drive_write, drive_delete, github_repo, github_ls, github_read, code_patch, code_check, code_run, msg_check, msg_reply, net_check, sys_check, purge_local, terminal_exec, finish",
+                 "plan_steps_bn": ["optional on Step 1: 2-5 concise Bangla mission steps"],
+                 "thought_bn": "Short clear Bangla explanation of what you are doing right now",
+                 "tool": "one of: write_live_content, code_patch, code_check, code_run, localhost_serve, bot_control, mcp_call, adb_exec, drive_ls, drive_search, drive_read, drive_write, drive_delete, github_repo, github_ls, github_read, msg_check, msg_reply, net_check, sys_check, purge_local, terminal_exec, finish",
                  "args": { ... tool specific args ... },
                  "is_done": false,
-                 "final_answer_bn": "Only fill when is_done is true or tool is finish: crisp verified Bangla report for the Boss"
+                 "final_answer_bn": "Only fill when is_done=true or tool=finish: crisp verified Bangla summary"
                }
             
             AVAILABLE TOOLS & ARGS:
-            - drive_ls: {"folder": "optional e.g. Argon4_Code, Memories, Terminal_Logs, Agent_Runs"}
-            - drive_search: {"query": "keyword"}
-            - drive_read: {"file_name": "exact or partial filename on Drive"}
-            - drive_write: {"file_name": "name.ext", "folder": "Argon4_Code", "content": "full text/code"}
-            - drive_delete: {"file_name": "name.ext"}  (Risk Tier-2: Boss approval required)
-            - github_repo: {"repo": "owner/repo"}
-            - github_ls: {"repo": "owner/repo", "path": "optional dir"}
-            - github_read: {"repo": "owner/repo", "path": "path/to/file"}
-            - code_patch: {"file_name": "name.ext", "language": "HTML|JavaScript|JSON|Kotlin|Python", "code": "complete fixed code"}
-            - code_check: {"file_name": "optional filename or empty for current RAM workspace"}
-            - code_run: {"js_code": "optional inline JS or empty to run current RAM code in sandbox"}
-            - msg_check: {"query": "optional sender/keyword or empty for all live notifications/messages"}
-            - msg_reply: {"sender": "name", "message": "reply text"}  (Risk Tier-2: Boss approval required)
-            - net_check: {"url": "https://..."} or {"host": "domain.com"}
-            - sys_check: {"sub": "status|storage|apps"}
-            - purge_local: {}  (Risk Tier-2: Boss approval required)
-            - terminal_exec: {"command": "any CLI command"}
-            - finish: {} (set is_done=true and write final_answer_bn)
+            - write_live_content / code_patch: {"file_name": "index.html|app.js|note.txt|bot.py", "language": "HTML|JavaScript|JSON|Kotlin|Python|Text", "code": "complete written content/code"}
+            - localhost_serve: {"action": "publish|start|stop|route", "port": 8080, "file_name": "index.html", "content": "optional html/js", "route_path": "/api/demo", "route_payload": "{\"ok\":true}"}
+            - bot_control: {"command": "list | create cron <name> <cmd> <min> | create webhook <name> <cmd> | start <id> | stop <id> | run <id> | logs"}
+            - mcp_call: {"server": "server_name", "tool_name": "tool_name", "arguments": {...}}
+            - adb_exec: {"command": "devices | battery | prop [key] | packages [q] | logcat 25 | shell <cmd> | tap <x> <y> | keyevent home | launch <app>"} (Mutating actions ask Boss approval)
+            - drive_ls / drive_search / drive_read / drive_write / drive_delete
+            - github_repo / github_ls / github_read
+            - code_check / code_run / msg_check / msg_reply / net_check / sys_check / purge_local / terminal_exec / finish
         """.trimIndent()
 
         val userPrompt = buildString {
             appendLine("BOSS ORDER: $goal")
             appendLine("STEP: $stepIndex / $maxSteps")
             appendLine("DRIVE CONNECTED: ${driveSt.isConnected} (${driveSt.linkedEmail})")
-            appendLine("ACTIVE RAM CODE WORKSPACE: ${termSt.activeFileName.ifBlank { "empty" }} (${termSt.activeLanguage}, ${termSt.activeCodeBuffer.length} chars)")
+            appendLine("LOCALHOST: running=${localSt.isRunning} url=${localSt.baseUrl} activePort=${localSt.activePort}")
+            appendLine("BOTS: total=${botSt.bots.size}, running=${botSt.bots.count { it.isRunning }}")
+            appendLine("HYBRID ADB: wireless=${adbSt.isWirelessConnected} (${adbSt.wirelessTarget}), accessibilityBridge=${adbSt.accessibilityBridgeReady}")
+            appendLine("CONNECTED MCP TOOLS:\n$mcpManifest")
+            appendLine("ACTIVE RAM WORKSPACE: ${termSt.activeFileName.ifBlank { "empty" }} (${termSt.activeLanguage}, ${termSt.activeCodeBuffer.length} chars)")
             if (scratchpad.isNotBlank()) {
                 appendLine("\nPREVIOUS STEPS & TOOL OBSERVATIONS:\n$scratchpad")
             } else {
-                appendLine("\nNo tools executed yet. Pick the best first real tool to fulfill the Boss's order.")
+                appendLine("\nStep 1: Output plan_steps_bn and call the first real tool.")
             }
         }
 

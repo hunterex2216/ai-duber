@@ -9,6 +9,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -60,6 +61,28 @@ data class SandboxExecutionRequest(
     val title: String
 )
 
+enum class LiveWritePhase(val labelBn: String) {
+    IDLE("প্রস্তুত"),
+    PLANNING("১. পরিকল্পনা তৈরি হচ্ছে..."),
+    WRITING("২. লাইন বাই লাইন লেখা হচ্ছে..."),
+    VERIFYING("৩. অডিট ও যাচাই চলছে..."),
+    SERVING("৪. লোকালহোস্টে লাইভ হচ্ছে..."),
+    DONE("✅ লেখা ও প্রসেস সম্পন্ন")
+}
+
+data class LiveWritingProcessState(
+    val isActive: Boolean = false,
+    val phase: LiveWritePhase = LiveWritePhase.IDLE,
+    val targetFileName: String = "",
+    val languageOrType: String = "",
+    val statusDetailBn: String = "",
+    val streamedContent: String = "",
+    val linesWritten: Int = 0,
+    val totalLines: Int = 0,
+    val charsWritten: Int = 0,
+    val totalChars: Int = 0
+)
+
 data class AgentTerminalState(
     val entries: List<TerminalLine> = emptyList(),
     val isRunningCommand: Boolean = false,
@@ -72,6 +95,7 @@ data class AgentTerminalState(
     val pendingSandboxRequest: SandboxExecutionRequest? = null,
     val lastSandboxHtml: String = "",
     val lastSandboxConsoleOutput: String = "",
+    val liveWriting: LiveWritingProcessState = LiveWritingProcessState(),
     val lastDriveFlushStatusBn: String = "☁️ 100% RAM + Google Drive-Only (0 B Local)"
 )
 
@@ -99,7 +123,7 @@ object AgentTerminalEngine {
                     timestamp = nowClock(),
                     kind = TerminalLineKind.SYSTEM,
                     actor = "SYS",
-                    text = "ARCHER AGENT TERMINAL v5.0 READY • 100% Google Drive-Only (0 B Local)\nType 'help' for CLI commands or give any Boss order to launch the Autonomous Brain."
+                    text = "ARCHER ANTIGRAVITY TERMINAL v6.0 READY • Localhost Auto-Port + Bots + MCP + Hybrid ADB\nType 'help' for CLI commands (serve, bot, mcp, adb, drive, gh, code) or type any Boss order!"
                 )
             )
         )
@@ -150,16 +174,119 @@ object AgentTerminalEngine {
 
     fun loadCodeIntoRamWorkspace(fileName: String, code: String, languageHint: String = "") {
         val detectedLang = languageHint.ifBlank { detectLanguageFromFileName(fileName, code) }
+        val linesCount = if (code.isEmpty()) 0 else code.lines().size
         _state.update {
             it.copy(
                 activeFileName = fileName,
                 activeLanguage = detectedLang,
-                activeCodeBuffer = code
+                activeCodeBuffer = code,
+                liveWriting = it.liveWriting.copy(
+                    targetFileName = fileName,
+                    languageOrType = detectedLang,
+                    streamedContent = code,
+                    linesWritten = linesCount,
+                    totalLines = linesCount,
+                    charsWritten = code.length,
+                    totalChars = code.length
+                )
             )
         }
-        // Mirror into CodingSessionBus RAM preview if HTML/JS so Boss can also inspect visually
         if (detectedLang == "HTML" || detectedLang == "JavaScript") {
             _state.update { it.copy(lastSandboxHtml = wrapRunnableHtml(code, detectedLang)) }
+        }
+    }
+
+    fun updateLiveWritePhase(
+        phase: LiveWritePhase,
+        targetFileName: String = _state.value.liveWriting.targetFileName,
+        languageOrType: String = _state.value.liveWriting.languageOrType,
+        statusDetailBn: String = ""
+    ) {
+        _state.update { st ->
+            st.copy(
+                liveWriting = st.liveWriting.copy(
+                    isActive = phase != LiveWritePhase.IDLE && phase != LiveWritePhase.DONE,
+                    phase = phase,
+                    targetFileName = targetFileName.ifBlank { st.liveWriting.targetFileName },
+                    languageOrType = languageOrType.ifBlank { st.liveWriting.languageOrType },
+                    statusDetailBn = statusDetailBn.ifBlank { phase.labelBn }
+                )
+            )
+        }
+    }
+
+    /**
+     * Streams newly authored code, HTML apps, bot scripts, or any written content progressively
+     * line-by-line so the user sees the full Antigravity live writing process in real time!
+     */
+    suspend fun streamWriteIntoWorkspace(
+        fileName: String,
+        content: String,
+        languageHint: String = "",
+        detailBn: String = ""
+    ) {
+        val detectedLang = languageHint.ifBlank { detectLanguageFromFileName(fileName, content) }
+        val allLines = content.lines()
+        val totalLines = allLines.size
+        val totalChars = content.length
+        _state.update {
+            it.copy(
+                activeFileName = fileName,
+                activeLanguage = detectedLang,
+                liveWriting = LiveWritingProcessState(
+                    isActive = true,
+                    phase = LiveWritePhase.WRITING,
+                    targetFileName = fileName,
+                    languageOrType = detectedLang,
+                    statusDetailBn = detailBn.ifBlank { "✍️ '$fileName' ($detectedLang) লেখা চলছে..." },
+                    streamedContent = "",
+                    linesWritten = 0,
+                    totalLines = totalLines,
+                    charsWritten = 0,
+                    totalChars = totalChars
+                )
+            )
+        }
+
+        // Progressive line batching capped to ~1.4s total so even large files stream smoothly without lag
+        val batches = 16.coerceAtMost(totalLines.coerceAtLeast(1))
+        val linesPerBatch = ((totalLines + batches - 1) / batches).coerceAtLeast(1)
+        val built = StringBuilder()
+        var currentLine = 0
+        while (currentLine < totalLines) {
+            val end = (currentLine + linesPerBatch).coerceAtMost(totalLines)
+            for (i in currentLine until end) {
+                if (i > 0) built.append('\n')
+                built.append(allLines[i])
+            }
+            currentLine = end
+            val snapshot = built.toString()
+            _state.update { st ->
+                st.copy(
+                    activeCodeBuffer = snapshot,
+                    liveWriting = st.liveWriting.copy(
+                        isActive = true,
+                        phase = LiveWritePhase.WRITING,
+                        streamedContent = snapshot,
+                        linesWritten = currentLine,
+                        totalLines = totalLines,
+                        charsWritten = snapshot.length,
+                        totalChars = totalChars
+                    )
+                )
+            }
+            delay(65L)
+        }
+
+        loadCodeIntoRamWorkspace(fileName, content, detectedLang)
+        _state.update { st ->
+            st.copy(
+                liveWriting = st.liveWriting.copy(
+                    isActive = false,
+                    phase = LiveWritePhase.DONE,
+                    statusDetailBn = "✅ '$fileName' ($totalLines লাইন, $totalChars অক্ষর) লেখা সম্পন্ন!"
+                )
+            )
         }
     }
 
@@ -231,6 +358,26 @@ object AgentTerminalEngine {
                     handleSystemCommand(context, subArgs).also { (ec, _) -> exitCode = ec }.second
                 }
 
+                "serve", "localhost", "server" -> {
+                    LocalhostServerEngine.handleCliCommand(context, args).also { (ec, _) -> exitCode = ec }.second
+                }
+
+                "bot", "bots" -> {
+                    LocalBotRunnerEngine.handleCliCommand(context, args).also { (ec, _) -> exitCode = ec }.second
+                }
+
+                "mcp" -> {
+                    McpToolConnectorEngine.handleCliCommand(context, args).also { (ec, _) -> exitCode = ec }.second
+                }
+
+                "adb" -> {
+                    HybridAdbBridgeEngine.handleCliCommand(context, args).also { (ec, _) -> exitCode = ec }.second
+                }
+
+                "shell" -> {
+                    HybridAdbBridgeEngine.handleCliCommand(context, listOf("shell") + args).also { (ec, _) -> exitCode = ec }.second
+                }
+
                 "flush" -> {
                     val res = flushTerminalLogToGoogleDrive(context)
                     exitCode = if (res.first) 0 else 1
@@ -239,7 +386,7 @@ object AgentTerminalEngine {
 
                 else -> {
                     exitCode = 127
-                    "Unknown CLI command: '$cmd'. Type 'help' for built-in commands or start with 'agent <order>' for the Autonomous Brain."
+                    "Unknown CLI command: '$cmd'. Type 'help' for commands (serve, bot, mcp, adb, drive, gh, code) or write any Boss order for the Autonomous Agent."
                 }
             }
         } catch (e: Exception) {
@@ -998,45 +1145,44 @@ object AgentTerminalEngine {
     }
 
     private fun buildHelpText(): String = """
-        ⚡ ARCHER AGENT TERMINAL v5.0 — COMMAND REFERENCE
-        ──────────────────────────────────────────────────
-        ☁️ GOOGLE DRIVE (100% Cloud-Only, 0 B Local):
-          drive status               Show Drive sync & 0 B local footprint
-          drive ls [folder]          List files in /AI_OS_Memory[/folder]
-          drive search <query>       Search memories, chats & code on Drive
-          drive cat <filename>       Pull file from Drive into RAM workspace
-          drive write <file> <text>  Write directly to Drive (zero local disk)
-          drive rm <filename>        Move file to Google Drive Trash
-          drive purge-local          Wipe all legacy mobile caches & Room rows
+        ⚡ ARCHER ANTIGRAVITY AGENT TERMINAL v6.0 — COMMAND REFERENCE
+        ─────────────────────────────────────────────────────────────
+        🌐 LOCALHOST SERVER (127.0.0.1 • AUTO BUSY-PORT SWITCH):
+          serve start [port]         Start server (auto-switches if port busy!)
+          serve stop | status        Stop or inspect active localhost port/URL
+          serve publish [file]       Publish RAM code/HTML straight to Localhost
+          serve route </api/x> <js>  Create a live custom JSON/text endpoint
+          serve routes | logs        List active routes or live HTTP requests
 
-        🐙 GITHUB CODE INSPECTOR:
-          gh repo <owner/repo>       Inspect repo info, stars & issues
-          gh ls <owner/repo> [path]  Browse files/folders in repo
-          gh cat <owner/repo> <path> Pull source code into RAM for check/run
-          gh commits <owner/repo>    Show recent commits
-          gh issues <owner/repo>     Show open issues
+        🤖 BOT RUNNER & CRON SCHEDULER:
+          bot list                   List Telegram, Webhook & Scheduled bots
+          bot create cron <n> <cmd>  Create recurring background task bot
+          bot create webhook <n> <c> Create localhost /bot/<id> webhook bot
+          bot start|stop|run <id>    Start, stop or run any bot immediately
+          bot logs                   Inspect recent live bot execution logs
 
-        🧪 CODE CHECKER & SANDBOX RUNNER:
-          code show                  View current code loaded in RAM
-          code check [file]          Run syntax, bracket, JSON & security audit
-          code run                   Execute JS/HTML in isolated WebView sandbox
-          code save [filename]       Save RAM code straight to Drive Argon4_Code
-          run js <code>              Run inline JavaScript in sandbox
-          run json <json>            Validate & pretty-print JSON
+        🔌 MCP (MODEL CONTEXT PROTOCOL) TOOLS:
+          mcp list                   Show built-in & external MCP servers
+          mcp add <n> <url> [tok]    Add Streamable HTTP/SSE MCP server
+          mcp connect <name>         Handshake & auto-discover MCP tools
+          mcp tools [name]           List all discovered MCP tools
+          mcp call <srv> <tool> [{}] Invoke any MCP tool with JSON args
 
-        📩 LIVE MESSAGES & DIAGNOSTICS:
-          msg list | unread          Inspect live WhatsApp/Telegram/SMS/Notifs
-          msg search <keyword>       Filter messages by sender or keyword
-          msg otp                    Check latest detected OTP code
-          msg reply <name> | <text>  Send inline reply to notification
-          net ping <host>            Ping host & measure latency
-          net get <url>              Fetch HTTP status & snippet
-          sys status | storage       Device RAM, battery & 0 B local audit
-          sys apps [query]           Search installed apps
-          flush                      Save terminal log straight to Drive
-          clear                      Clear RAM terminal buffer
+        📱 HYBRID ADB & SYSTEM BRIDGE:
+          adb devices                Show local device, Accessibility & Wireless ADB
+          adb connect <ip:port>      Connect Wireless Debugging / TCP ADB
+          adb shell <cmd>            Run Wireless ADB or safe local shell cmd
+          adb prop [key] | battery   Inspect Android properties & battery
+          adb packages [q] | logcat  List installed packages or recent logcat
+          adb tap|swipe|input|keyevent|launch   Hybrid device control bridge
 
-        🤖 AUTONOMOUS BRAIN (BOSS-GATED):
-          agent <order>              Run full multi-step ReAct autonomous loop!
+        ☁️ GOOGLE DRIVE & GITHUB & CODE:
+          drive status | ls | search | cat | write | rm | purge-local
+          gh repo|ls|cat|commits|issues <owner/repo>
+          code show | check | run | save    •    run js <code> | run json <j>
+          msg list | unread | otp | reply   •    net ping|get  •  sys status
+
+        🧠 ANTIGRAVITY AUTONOMOUS AGENT:
+          Type any Bangla/English order directly or 'agent <order>'!
     """.trimIndent()
 }

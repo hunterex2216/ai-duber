@@ -97,6 +97,10 @@ import com.example.service.AutonomousAgentBrain
 import com.example.service.AutonomousBrainMode
 import com.example.service.AutonomousBrainState
 import com.example.service.GoogleDriveMemorySyncService
+import com.example.service.HybridAdbBridgeEngine
+import com.example.service.LocalBotRunnerEngine
+import com.example.service.LocalhostServerEngine
+import com.example.service.McpToolConnectorEngine
 import com.example.service.PendingRiskApproval
 import com.example.service.TerminalLine
 import com.example.service.TerminalLineKind
@@ -107,6 +111,7 @@ import com.example.ui.theme.ObsidianBackground
 import com.example.ui.theme.ObsidianCard
 import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.PulseRose
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
@@ -313,12 +318,17 @@ fun AgentTerminalModal(
     val termState by AgentTerminalEngine.state.collectAsState()
     val brainState by AutonomousAgentBrain.state.collectAsState()
     val driveState by GoogleDriveMemorySyncService.state.collectAsState()
+    val localState by LocalhostServerEngine.state.collectAsState()
+    val botState by LocalBotRunnerEngine.state.collectAsState()
 
-    var selectedTab by remember { mutableIntStateOf(0) } // 0=Console, 1=Code & Sandbox, 2=Step Trace
+    var selectedTab by remember { mutableIntStateOf(0) } // 0=Console, 1=Plan & Live Write, 2=Localhost, 3=Bots, 4=MCP/ADB
     var commandInput by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
         AutonomousAgentBrain.consumeTerminalOverlayRequest()
+        LocalBotRunnerEngine.ensureInitialized(context, geminiApiKey)
+        McpToolConnectorEngine.ensureInitialized(context)
+        HybridAdbBridgeEngine.refreshBridgeStatus(context)
     }
 
     val submitInput: (String) -> Unit = { raw ->
@@ -329,7 +339,9 @@ fun AgentTerminalModal(
             val cliPrefixes = listOf(
                 "help", "?", "clear", "cls", "drive", "gh", "github",
                 "msg", "messages", "notif", "code", "run", "check",
-                "net", "curl", "ping", "sys", "status", "flush"
+                "net", "curl", "ping", "sys", "status", "flush",
+                "serve", "localhost", "server", "bot", "bots",
+                "mcp", "adb", "shell"
             )
             val firstToken = lower.split(Regex("\\s+")).firstOrNull().orEmpty()
             val isExplicitAgentOrder = lower.startsWith("agent ")
@@ -401,40 +413,97 @@ fun AgentTerminalModal(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                // 2. 3-Tab Switcher
-                val tabs = listOf(">_ কনসোল", "⚡ কোড ও স্যান্ডবক্স", "🧠 স্টেপ (${brainState.steps.size})")
+                // 2. 5-Tab Antigravity Mission Dock (Horizontally Scrollable)
+                val runningBotCount = botState.bots.count { it.isRunning }
+                val tabs = listOf(
+                    ">_ কনসোল",
+                    if (termState.liveWriting.isActive) "✍️ লিখছে..." else "🧠 প্ল্যান ও লেখা",
+                    if (localState.isRunning) "🌐 :${localState.activePort}" else "🌐 লোকালহোস্ট",
+                    if (runningBotCount > 0) "🤖 বট ($runningBotCount)" else "🤖 বট",
+                    "🔌 MCP/ADB"
+                )
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
                         .background(ObsidianCard)
                         .border(1.dp, TermBorderSubtle, RoundedCornerShape(10.dp))
+                        .horizontalScroll(rememberScrollState())
                         .padding(3.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     tabs.forEachIndexed { idx, label ->
                         val active = selectedTab == idx
+                        val highlightCyan = idx == 1 && (termState.liveWriting.isActive || brainState.isActive)
+                        val tabAccent = if (highlightCyan) ElectricCyan else EmeraldSuccess
                         Surface(
-                            color = if (active) EmeraldSuccess.copy(alpha = 0.2f) else Color.Transparent,
+                            color = if (active) tabAccent.copy(alpha = 0.2f) else Color.Transparent,
                             shape = RoundedCornerShape(8.dp),
-                            border = if (active) BorderStroke(1.dp, EmeraldSuccess.copy(alpha = 0.6f)) else null,
+                            border = if (active || highlightCyan) BorderStroke(1.dp, tabAccent.copy(alpha = if (active) 0.7f else 0.45f)) else null,
                             modifier = Modifier
-                                .weight(1f)
                                 .height(38.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .clickable { selectedTab = idx }
                                 .testTag("terminal_tab_$idx")
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 10.dp)
+                            ) {
                                 Text(
                                     text = label,
-                                    color = if (active) EmeraldSuccess else TermMutedText,
-                                    fontSize = 11.sp,
-                                    fontWeight = if (active) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                    color = if (active || highlightCyan) tabAccent else TermMutedText,
+                                    fontSize = 10.8.sp,
+                                    fontWeight = if (active || highlightCyan) FontWeight.ExtraBold else FontWeight.SemiBold,
                                     fontFamily = FontFamily.Monospace,
                                     maxLines = 1
                                 )
                             }
+                        }
+                    }
+                }
+
+                // Live Writing Process Mini-Banner when active on another tab (1-tap jump to watch line-by-line writing!)
+                val liveWriting = termState.liveWriting
+                AnimatedVisibility(visible = liveWriting.isActive && selectedTab != 1) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(ElectricCyan.copy(alpha = 0.14f))
+                            .border(1.dp, ElectricCyan.copy(alpha = 0.65f), RoundedCornerShape(9.dp))
+                            .clickable { selectedTab = 1 }
+                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                            .testTag("live_writing_mini_banner")
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "✍️ ${liveWriting.phase.labelBn} ${liveWriting.targetFileName}",
+                                color = ElectricCyan,
+                                fontSize = 10.8.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${liveWriting.linesWritten}/${liveWriting.totalLines} lines • লাইভ প্রসেস দেখতে ট্যাপ করুন",
+                                color = Color.White,
+                                fontSize = 9.8.sp,
+                                maxLines = 1
+                            )
+                        }
+                        Surface(color = ElectricCyan, shape = RoundedCornerShape(6.dp)) {
+                            Text(
+                                text = "লাইভ দেখুন",
+                                color = Color.Black,
+                                fontSize = 9.8.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
                         }
                     }
                 }
@@ -455,14 +524,32 @@ fun AgentTerminalModal(
                             modifier = Modifier.fillMaxSize()
                         )
 
-                        1 -> TerminalCodeAndSandboxTab(
+                        1 -> AntigravityPlanAndLiveWriteTab(
                             termState = termState,
-                            onCheckCode = { submitInput("code check") },
-                            onRunCode = { submitInput("code run") },
-                            onSaveCodeToDrive = { submitInput("code save") }
+                            brainState = brainState,
+                            onRunOnLocalhost = {
+                                scope.launch(Dispatchers.IO) {
+                                    val code = termState.activeCodeBuffer
+                                    if (code.isNotBlank()) {
+                                        val name = termState.activeFileName.ifBlank { "index.html" }
+                                        LocalhostServerEngine.publishFile(context, name, code, setAsIndex = true, autoStartIfStopped = true)
+                                    } else {
+                                        LocalhostServerEngine.startServer(context, localState.activePort)
+                                    }
+                                }
+                                selectedTab = 2
+                            },
+                            onRunSandbox = { submitInput("code run") },
+                            onAuditCode = { submitInput("code check") },
+                            onSaveCodeToDrive = { submitInput("code save") },
+                            onOpenPreviewTab = { selectedTab = 2 }
                         )
 
-                        else -> TerminalStepTraceTab(brainState = brainState)
+                        2 -> AntigravityLocalhostTab(termState = termState)
+
+                        3 -> AntigravityBotsAndCronTab(geminiApiKey = geminiApiKey)
+
+                        else -> AntigravityMcpAndAdbTab()
                     }
                 }
 
@@ -488,13 +575,14 @@ fun AgentTerminalModal(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     val quickChips = listOf(
-                        "📁 Drive ফাইল" to "drive ls",
-                        "📩 মেসেজ চেক" to "msg list",
+                        "🌐 Localhost" to "serve start",
+                        "🤖 Bots" to "bot list",
+                        "🔌 MCP" to "mcp tools",
+                        "📱 ADB" to "adb devices",
+                        "📁 Drive" to "drive ls",
                         "🔍 কোড চেক" to "code check",
-                        "▶ কোড রান" to "code run",
+                        "▶ রান" to "code run",
                         "⚙️ সিস্টেম" to "sys status",
-                        "🧹 লোকাল ক্লিন" to "drive purge-local",
-                        "☁️ লগ সেভ" to "flush",
                         "❓ Help" to "help",
                         "Clear" to "clear"
                     )
@@ -536,7 +624,7 @@ fun AgentTerminalModal(
                         onValueChange = { commandInput = it },
                         placeholder = {
                             Text(
-                                text = "কমান্ড (drive ls / msg list) বা বসের অটোনমাস আদেশ...",
+                                text = "serve / bot / mcp / adb বা যেকোনো কোড/অ্যাপ তৈরির আদেশ...",
                                 color = TermMutedText.copy(alpha = 0.7f),
                                 fontSize = 11.5.sp,
                                 maxLines = 1,
@@ -939,7 +1027,7 @@ private fun TerminalCodeAndSandboxTab(
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun IsolatedTerminalSandboxWebView(
+internal fun IsolatedTerminalSandboxWebView(
     htmlDocument: String,
     requestId: Long,
     modifier: Modifier = Modifier
