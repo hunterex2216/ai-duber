@@ -34,8 +34,6 @@ data class HybridAdbState(
     val wirelessTarget: String = "",
     val wirelessDeviceBanner: String = "",
     val accessibilityBridgeReady: Boolean = false,
-    val isRootAvailable: Boolean = false,
-    val isShizukuInstalled: Boolean = false,
     val statusBn: String = "হাইব্রিড ADB প্রস্তুত (লোকাল শেল + ডিভাইস ব্রিজ সচল)",
     val lastOutput: String = ""
 )
@@ -83,25 +81,12 @@ object HybridAdbBridgeEngine {
     @Volatile
     private var wirelessPort: Int = 0
 
-    private fun detectSuBinary(): Boolean = listOf(
-        "/system/bin/su", "/system/xbin/su", "/sbin/su", "/su/bin/su", "/debug_ramdisk/su"
-    ).any { java.io.File(it).exists() }
-
-    private fun detectShizukuInstalled(context: Context): Boolean = runCatching {
-        context.packageManager.getPackageInfo("moe.shizuku.privileged.api", 0)
-        true
-    }.getOrDefault(false)
-
     fun refreshBridgeStatus(context: Context) {
         AccessibilityAutomationBus.syncPermissionState(context)
         val accReady = AccessibilityAutomationBus.state.value.isServiceEnabled
-        val rootReady = detectSuBinary()
-        val shizukuReady = detectShizukuInstalled(context)
         _state.update {
             it.copy(
                 accessibilityBridgeReady = accReady,
-                isRootAvailable = rootReady,
-                isShizukuInstalled = shizukuReady,
                 statusBn = when {
                     it.isWirelessConnected -> "🟢 Wireless ADB (${it.wirelessTarget}) + ডিভাইস ব্রিজ সচল"
                     accReady -> "🟢 লোকাল শেল + অ্যাক্সেসিবিলিটি ADB ব্রিজ সচল"
@@ -179,8 +164,6 @@ object HybridAdbBridgeEngine {
                     appendLine("📱 HYBRID ADB & SYSTEM BRIDGE")
                     appendLine("  • local-android-device   device  (${Build.MANUFACTURER} ${Build.MODEL} • Android ${Build.VERSION.RELEASE})")
                     appendLine("  • accessibility-bridge   ${if (st.accessibilityBridgeReady) "ONLINE (tap/swipe/input/keys ready)" else "OFFLINE (enable Accessibility in Settings)"}")
-                    appendLine("  • root-su-bridge         ${if (st.isRootAvailable) "AVAILABLE (su binary detected)" else "NO_SU (unrooted)"}")
-                    appendLine("  • shizuku-bridge         ${if (st.isShizukuInstalled) "INSTALLED (moe.shizuku.privileged.api)" else "NOT_INSTALLED"}")
                     if (st.isWirelessConnected) {
                         append("  • ${st.wirelessTarget}   WIRELESS_ADB_ONLINE (${st.wirelessDeviceBanner})")
                     } else {
@@ -195,15 +178,6 @@ object HybridAdbBridgeEngine {
             }
 
             "disconnect" -> disconnectWirelessAdb()
-
-            "root", "su" -> {
-                val rootCmd = rest.joinToString(" ").trim()
-                if (rootCmd.isBlank()) {
-                    executeRootShell("id")
-                } else {
-                    executeRootShell(rootCmd)
-                }
-            }
 
             "shell" -> {
                 val shellCmd = rest.joinToString(" ").trim()
@@ -379,30 +353,9 @@ object HybridAdbBridgeEngine {
         val tokens = rawCommand.split(Regex("\\s+")).filter { it.isNotBlank() }
         val bin = tokens.firstOrNull().orEmpty()
         if (bin !in SAFE_LOCAL_BINARIES) {
-            if (_state.value.isRootAvailable) {
-                return executeRootShell(rawCommand)
-            }
             return 1 to "ℹ️ লোকাল স্যান্ডবক্সে অনুমোদিত শেল কমান্ড: ${SAFE_LOCAL_BINARIES.joinToString(", ")}\nঅন্যান্য ফুল শেল কমান্ডের জন্য 'adb connect <ip:port>' দিয়ে Wireless ADB কানেক্ট করুন।"
         }
         return executeLocalSafeBinary(tokens)
-    }
-
-    private fun executeRootShell(command: String): Pair<Int, String> {
-        return try {
-            val process = ProcessBuilder("su", "-c", command)
-                .redirectErrorStream(true)
-                .start()
-            val finished = process.waitFor(8, TimeUnit.SECONDS)
-            if (!finished) {
-                process.destroyForcibly()
-                return 1 to "⏱️ Root (su) কমান্ড টাইমআউট হয়েছে (8s)।"
-            }
-            val output = process.inputStream.bufferedReader().use { it.readText() }.trim().take(3000)
-            val ec = process.exitValue()
-            ec to (output.ifBlank { "(root exit $ec, no output)" })
-        } catch (e: Exception) {
-            1 to "Root su failed: ${e.message ?: e.javaClass.simpleName}"
-        }
     }
 
     private fun executeLocalSafeBinary(commandTokens: List<String>): Pair<Int, String> {
@@ -571,46 +524,4 @@ object HybridAdbBridgeEngine {
         gen.initialize(spec)
         gen.generateKeyPair()
     }.getOrNull()
-
-    fun saveLastWirelessTarget(context: Context, host: String, port: Int) {
-        context.getSharedPreferences("archer_adb_prefs", Context.MODE_PRIVATE)
-            .edit()
-            .putString("last_host", host.trim())
-            .putInt("last_port", port)
-            .apply()
-    }
-
-    suspend fun autoConnectLocalOrLastWireless(context: Context): Boolean = withContext(Dispatchers.IO) {
-        if (_state.value.isWirelessConnected && wirelessHost.isNotBlank() && wirelessPort > 0) {
-            return@withContext true
-        }
-        val prefs = context.getSharedPreferences("archer_adb_prefs", Context.MODE_PRIVATE)
-        val lastHost = prefs.getString("last_host", "").orEmpty().trim()
-        val lastPort = prefs.getInt("last_port", 0)
-        val candidates = buildList {
-            if (lastHost.isNotBlank() && lastPort in 1..65535) add(lastHost to lastPort)
-            add("127.0.0.1" to 5555)
-        }
-        for ((host, port) in candidates) {
-            val ok = runCatching {
-                Socket().use { s ->
-                    s.connect(InetSocketAddress(host, port), 1200)
-                }
-                true
-            }.getOrDefault(false)
-            if (ok) {
-                wirelessHost = host
-                wirelessPort = port
-                _state.update {
-                    it.copy(
-                        isWirelessConnected = true,
-                        wirelessTarget = "$host:$port",
-                        statusBn = "✅ Wireless ADB ($host:$port) সংযুক্ত"
-                    )
-                }
-                return@withContext true
-            }
-        }
-        false
-    }
 }

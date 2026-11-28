@@ -223,315 +223,6 @@ class OmniAgentViewModel(application: Application) : AndroidViewModel(applicatio
                 historyRepo.pruneLocalCacheForZeroPhoneStorageImpact()
             }
         }
-        registerUnifiedAgentPlatformBridge()
-    }
-
-    private fun speakAgentMessageThroughLiveOrTts(text: String) {
-        val clean = text.trim()
-        if (clean.isBlank()) return
-        _liveArcherReply.value = clean
-        if (_isAgentPoweredOff.value) return
-        val deliveredToLive = ::multimodalLiveService.isInitialized &&
-            multimodalLiveService.speakAgentMessageViaLiveApi(clean)
-        if (!deliveredToLive) {
-            voiceBridge.speak(clean)
-        }
-    }
-
-    private fun registerUnifiedAgentPlatformBridge() {
-        val ctx = getApplication<Application>().applicationContext
-        com.example.service.AutonomousAgentBrain.registerPlatformBridge(
-            object : com.example.service.AgentPlatformBridge {
-                override suspend fun executePhoneOrScreenAction(
-                    goal: String,
-                    targetApp: String,
-                    recipient: String,
-                    message: String,
-                    autoSend: Boolean
-                ): String {
-                    val key = (if (::multimodalLiveService.isInitialized) multimodalLiveService.currentApiKey() else "")
-                        .ifBlank { _geminiApiKeyState.value }.trim()
-                    val a11yReady = com.example.service.AccessibilityAutomationBus.state.value.isServiceEnabled &&
-                        com.example.service.AccessibilityAutomationBus.serviceInstance != null
-                    if (key.isNotBlank() && a11yReady && (targetApp.isNotBlank() || recipient.isNotBlank() || message.isNotBlank())) {
-                        val res = com.example.service.AutonomousScreenAgent.runTask(
-                            context = ctx,
-                            apiKey = key,
-                            goal = goal,
-                            appHint = targetApp,
-                            recipientHint = recipient,
-                            messageHint = message,
-                            stopBeforeFinalSend = !autoSend,
-                            onProgress = { st -> if (st.isNotBlank()) _liveArcherReply.value = st }
-                        )
-                        return res.summaryBn
-                    }
-                    val plan = buildPlanFromAiResponse(
-                        userPrompt = goal,
-                        effectiveCommand = goal,
-                        rawResponse = goal,
-                        triggeredByWakeWord = false,
-                        modelUsed = multimodalLiveState.value.activeModelName,
-                        allowKeywordFallbackWhenNoTag = true
-                    )
-                    if (plan.steps.isNotEmpty()) {
-                        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                            plan.steps.mapIndexed { idx, step ->
-                                deviceExecutor.executeStep(step, launchExternalIntents = idx == 0)
-                            }.joinToString("; ")
-                        }
-                    }
-                    return deviceExecutor.executeMessagingAutonomous(
-                        appName = targetApp,
-                        recipient = recipient,
-                        messageText = message,
-                        fullGoal = goal,
-                        stopBeforeFinalSend = !autoSend
-                    )
-                }
-
-                override suspend fun readLiveScreenSnapshot(): String {
-                    val svc = com.example.service.AccessibilityAutomationBus.serviceInstance
-                    if (::multimodalLiveService.isInitialized) multimodalLiveService.pushFreshScreenFrameNow()
-                    if (svc == null) {
-                        return "Accessibility Service বন্ধ আছে — স্ক্রিন পড়ার জন্য Settings থেকে Accessibility চালু করুন।"
-                    }
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                        svc.refreshSnapshotNow(force = true)
-                    }
-                    val obs = svc.captureRichScreenObservation()
-                    val pkg = obs?.packageName?.ifBlank { com.example.service.ScreenMemory.currentPkg }
-                        ?: com.example.service.ScreenMemory.currentPkg
-                    com.example.service.AppKnowledgeRegistry.learnLiveAppStructure(
-                        pkg = pkg,
-                        elems = com.example.service.ScreenMemory.currentElems,
-                        ctx = ctx
-                    )
-                    val guide = com.example.service.AppKnowledgeRegistry.guideForPackage(pkg)
-                    return buildString {
-                        appendLine("FOREGROUND_APP: $pkg")
-                        if (!obs?.windowTitle.isNullOrBlank()) appendLine("WINDOW: ${obs?.windowTitle}")
-                        appendLine("GUIDE: $guide")
-                        if (obs != null) appendLine(obs.toPromptText().take(1600))
-                        else appendLine("ELEMENTS: ${com.example.service.ScreenMemory.describeCurrent(28)}")
-                    }.trim()
-                }
-
-                override suspend fun installApp(appName: String, isUpdate: Boolean): String {
-                    return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                        deviceExecutor.installAppFromPlayStore(
-                            appNameOrQuery = appName,
-                            launchExternal = true,
-                            forceUpdateMode = isUpdate
-                        )
-                    }
-                }
-
-                override suspend fun runSmartRoutine(routineId: String): String {
-                    val res = com.example.service.SmartRoutinesEngine.executeRoutine(
-                        context = ctx,
-                        routineIdOrQuery = routineId,
-                        deviceExecutor = deviceExecutor,
-                        onCleanJunkMemories = { purgeJunkFromMemoryNow() }
-                    )
-                    return res.summaryBn
-                }
-
-                override suspend fun webSearch(query: String, useMaps: Boolean, url: String): String {
-                    val key = (if (::multimodalLiveService.isInitialized) multimodalLiveService.currentApiKey() else "")
-                        .ifBlank { _geminiApiKeyState.value }
-                    return com.example.service.AgentAbilitySwitchesBus.searchWebOrMapsInBackground(
-                        context = ctx,
-                        apiKey = key,
-                        query = query,
-                        useMapsGrounding = useMaps,
-                        targetUrl = url
-                    )
-                }
-
-                override suspend fun generateImage(prompt: String, editExisting: Boolean): String {
-                    val key = (if (::multimodalLiveService.isInitialized) multimodalLiveService.currentApiKey() else "")
-                        .ifBlank { _geminiApiKeyState.value }
-                    return com.example.service.AgentAbilitySwitchesBus.createImageWithGemini(
-                        context = ctx,
-                        apiKey = key,
-                        prompt = prompt,
-                        editExistingImage = editExisting
-                    )
-                }
-
-                override suspend fun memoryOp(
-                    op: String,
-                    title: String,
-                    content: String,
-                    category: String,
-                    query: String
-                ): String {
-                    return when (op.lowercase()) {
-                        "save" -> {
-                            val fact = content.ifBlank { query }
-                            val t = title.ifBlank { "গুরুত্বপূর্ণ তথ্য" }
-                            if (fact.isBlank()) return "সেভ করার মতো কোনো তথ্য নেই।"
-                            historyRepo.saveMemoryNote(t, fact, category.ifBlank { "USER_PREFERENCE" })
-                            val cloudOk = com.example.service.GoogleDriveMemorySyncService.backupMemoryNoteToDrive(
-                                context = ctx,
-                                title = t,
-                                factContent = fact,
-                                tagsOrCategory = category.ifBlank { "USER_PREFERENCE" }
-                            )
-                            if (cloudOk) "মেমোরি ও Google Drive-এ সেভ হয়েছে: '$t — $fact'"
-                            else "ফোনে মেমোরি সেভ হয়েছে (Drive কানেক্ট হলে সিঙ্ক হবে): '$t — $fact'"
-                        }
-                        "forget", "delete" -> {
-                            com.example.service.GoogleDriveMemorySyncService.forgetFromBrain(ctx, query.ifBlank { content }, "MEMORY", "YES")
-                        }
-                        else -> {
-                            val localRes = historyRepo.searchLocalMemoryTimeMachine(query)
-                            val driveRes = com.example.service.GoogleDriveMemorySyncService.searchGoogleDriveMemory(ctx, query)
-                            "$localRes\n$driveRes"
-                        }
-                    }
-                }
-
-                override suspend fun hardwareControl(op: String, value: String, label: String): String {
-                    return when (op.uppercase()) {
-                        "TORCH_ON" -> { deviceExecutor.setFlashlight(true); "ফ্ল্যাশলাইট চালু করেছি।" }
-                        "TORCH_OFF" -> { deviceExecutor.setFlashlight(false); "ফ্ল্যাশলাইট বন্ধ করেছি।" }
-                        "SET_VOLUME" -> {
-                            val pct = value.filter { it.isDigit() }.toIntOrNull()?.coerceIn(0, 100) ?: 70
-                            deviceExecutor.setStreamVolumePercent(label.ifBlank { "MUSIC" }, pct, "")
-                        }
-                        "SET_BRIGHTNESS" -> {
-                            val pct = value.filter { it.isDigit() }.toIntOrNull()?.coerceIn(5, 100) ?: 75
-                            deviceExecutor.setScreenBrightnessPercent(pct)
-                        }
-                        "SET_ALARM" -> {
-                            val parts = value.split(":")
-                            val hr = parts.getOrNull(0)?.filter { it.isDigit() }?.toIntOrNull()?.coerceIn(0, 23) ?: 7
-                            val min = parts.getOrNull(1)?.filter { it.isDigit() }?.toIntOrNull()?.coerceIn(0, 59) ?: 0
-                            deviceExecutor.setSystemAlarm(hr, min, label.ifBlank { "AI Alarm" })
-                            "অ্যালার্ম সেট করেছি: ${String.format(Locale.US, "%02d:%02d", hr, min)}"
-                        }
-                        "CHECK_BATTERY" -> {
-                            deviceExecutor.refreshHardwareState()
-                            val hw = deviceExecutor.hardwareState.value
-                            "ব্যাটারি ${hw.batteryPercent}% (${if (hw.isCharging) "চার্জ হচ্ছে" else "চার্জার খোলা"}), ভলিউম ${hw.musicVolumePercent}%।"
-                        }
-                        else -> "অজানা হার্ডওয়্যার অপারেশন: $op"
-                    }
-                }
-
-                override suspend fun notificationAssist(mode: String, appOrSender: String, replyText: String): String {
-                    return when (mode.uppercase()) {
-                        "CHECK_OTP" -> {
-                            val st = com.example.service.NotificationReplyBus.state.value
-                            if (st.pendingOtpCode.isNotBlank()) "OTP পাওয়া গেছে (${st.pendingOtpSourceApp}): ${st.pendingOtpCode}"
-                            else "নতুন কোনো OTP নোটিফিকেশন নেই।"
-                        }
-                        "INLINE_REPLY" -> {
-                            com.example.service.NotificationReplyBus.sendInlineReply(ctx, appOrSender, replyText).second
-                        }
-                        else -> com.example.service.NotificationReplyBus.readNotificationsSummary(appOrSender)
-                    }
-                }
-
-                override suspend fun voiceBiometrics(
-                    op: String,
-                    speakerName: String,
-                    role: String,
-                    genderHint: String,
-                    lockEnabled: String
-                ): String {
-                    return when (op.uppercase()) {
-                        "ENROLL_BOSS_VOICE", "ENROLL_VOICE" -> {
-                            val parsedGender = com.example.service.DetectedSpeakerGender.fromString(genderHint)
-                                .takeIf { it != com.example.service.DetectedSpeakerGender.UNKNOWN }
-                            com.example.service.VoiceBiometricsEngine.enrollSpeakerFromRecentVoiceBuffer(
-                                context = ctx,
-                                speakerName = speakerName.ifBlank { "বস" },
-                                isOwnerBoss = speakerName.isBlank() || speakerName.equals("বস", true),
-                                genderOverride = parsedGender
-                            )
-                        }
-                        else -> {
-                            val st = com.example.service.VoiceBiometricsEngine.state.value
-                            "বর্তমান বক্তা: ${st.activeSpeakerName} (${st.detectedGender.labelBn}) • ম্যাচ ${st.similarityScorePercent}%"
-                        }
-                    }
-                }
-
-                override suspend fun voiceSettings(
-                    voice: String,
-                    micBoost: String,
-                    audioRoute: String,
-                    personality: String,
-                    customRule: String
-                ): String {
-                    val out = mutableListOf<String>()
-                    micBoost.toFloatOrNull()?.let {
-                        setMicListeningPower(it, speakConfirmation = false)
-                        out.add("মাইক সেন্সিটিভিটি ${it}x করেছি")
-                    }
-                    if (voice.isNotBlank()) {
-                        val vPreset = AgentVoicePreset.fromIdOrVoiceName(voice)
-                        selectVoicePreset(vPreset, speakConfirmation = false)
-                        out.add("ভয়েস ${vPreset.titleBn} সেট করেছি")
-                    }
-                    if (personality.isNotBlank()) {
-                        val preset = AgentPersonalityPreset.fromId(personality)
-                        selectPersonality(preset, customRule, speakConfirmation = false)
-                        out.add("পার্সোনালিটি ${preset.titleBn} সেট করেছি")
-                    }
-                    return if (out.isEmpty()) "ভয়েস সেটিংস অপরিবর্তিত।" else out.joinToString(", ")
-                }
-
-                override suspend fun sendGeneratedFile(
-                    recipient: String,
-                    fileName: String,
-                    sendAsZip: Boolean,
-                    caption: String
-                ): String {
-                    return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                        codingAndContactsManager.shareGeneratedArtifactToContactOrApp(
-                            targetContactOrApp = recipient,
-                            preferredFileName = fileName,
-                            sendAsZip = sendAsZip,
-                            captionText = caption
-                        )
-                    }
-                }
-
-                override fun confirmPendingSave(shouldSave: Boolean): String = executePendingSaveDecision(shouldSave)
-
-                override fun selfHealOrUpdate(mode: String, title: String, spec: String): String {
-                    return if (mode.contains("HEAL", true) || mode.contains("REPAIR", true)) {
-                        com.example.service.SmartMemoryAndSelfUpdateEngine.runSelfDiagnosticsAndRepair(ctx, spec)
-                    } else {
-                        val out = com.example.service.SmartMemoryAndSelfUpdateEngine.installLiveFeatureUpdate(
-                            featureTitle = title.ifBlank { spec.take(36) },
-                            featurePromptOrRule = spec,
-                            triggerHint = title
-                        )
-                        if (::multimodalLiveService.isInitialized) {
-                            multimodalLiveService.pushLiveSystemDirectiveOverride("$title -> $spec")
-                        }
-                        out
-                    }
-                }
-
-                override fun speakViaLiveApi(text: String) {
-                    speakAgentMessageThroughLiveOrTts(text)
-                }
-
-                override fun showStatusReply(text: String) {
-                    _liveArcherReply.value = text
-                }
-
-                override fun stopAllExternalMacros() {
-                    com.example.service.AccessibilityAutomationBus.cancelAllPendingMacros()
-                }
-            }
-        )
     }
 
     fun isMainScreenShareActive(): Boolean {
@@ -652,38 +343,6 @@ class OmniAgentViewModel(application: Application) : AndroidViewModel(applicatio
     private suspend fun executeNamedLiveTool(name: String, args: org.json.JSONObject): String {
         val ctx = getApplication<Application>().applicationContext
         return when (name) {
-            "run_jarvis_agent" -> {
-                val goal = args.optString("goal").trim()
-                val mode = args.optString("mode", "AUTO").trim()
-                markAssignedTaskStarted(goal, windowMs = 95_000L)
-                val key = (if (::multimodalLiveService.isInitialized) multimodalLiveService.currentApiKey() else "")
-                    .ifBlank { _geminiApiKeyState.value }
-                com.example.service.AutonomousAgentBrain.handleVoiceOrChatTurn(
-                    context = ctx,
-                    goal = goal,
-                    apiKey = key,
-                    requestedMode = mode,
-                    fromVoice = true
-                )
-            }
-            "live_session_control" -> {
-                val feat = args.optString("feature").trim().uppercase()
-                when (feat) {
-                    "MIC_MUTE" -> { multimodalLiveService.setMicMuted(true); "মাইক্রোফোন মিউট করেছি।" }
-                    "MIC_UNMUTE" -> { multimodalLiveService.setMicMuted(false); "মাইক্রোফোন চালু করেছি।" }
-                    "SPEAKER_MUTE" -> { multimodalLiveService.setSpeakerMuted(true); "স্পিকার মিউট করেছি।" }
-                    "CAMERA_ON" -> { if (!multimodalLiveState.value.isCameraStreamEnabled) toggleLiveCameraStream(); "ক্যামেরা চালু করেছি।" }
-                    "CAMERA_OFF" -> { if (multimodalLiveState.value.isCameraStreamEnabled) toggleLiveCameraStream(); "ক্যামেরা বন্ধ করেছি।" }
-                    "SCREEN_SHARE_ON" -> { if (!multimodalLiveState.value.isScreenStreamEnabled) toggleLiveScreenStream(); "স্ক্রিন শেয়ার চালু করেছি।" }
-                    "SCREEN_SHARE_OFF" -> { if (multimodalLiveState.value.isScreenStreamEnabled) toggleLiveScreenStream(); "স্ক্রিন শেয়ার বন্ধ করেছি।" }
-                    "TOUCH_EFFECT_ON" -> { com.example.service.TouchEffectBus.set(ctx, true); "টাচ ইফেক্ট চালু করেছি।" }
-                    "TOUCH_EFFECT_OFF" -> { com.example.service.TouchEffectBus.set(ctx, false); "টাচ ইফেক্ট বন্ধ করেছি।" }
-                    else -> "লাইভ সেটিং আপডেট হয়েছে।"
-                }
-            }
-            "stop_all_tasks" -> {
-                com.example.service.AutonomousAgentBrain.stopAllTasksAndTimers()
-            }
             "install_app" -> {
                 val appName = args.optString("app_name").ifBlank {
                     args.optString("target").ifBlank { args.optString("query") }
@@ -3266,12 +2925,18 @@ class OmniAgentViewModel(application: Application) : AndroidViewModel(applicatio
             val ctx = getApplication<Application>().applicationContext
             val key = multimodalLiveService.currentApiKey().ifBlank { _geminiApiKeyState.value }
             val cleanGoal = rawTrimmed.removePrefix("agent ").removePrefix("AGENT ").trim()
-            com.example.service.AutonomousAgentBrain.launchBackgroundJarvisTask(
+            val startMsg = "জি স্যার, আপনার আদেশ পেয়েছি—অটোনমাস ব্রেইন ও টার্মিনাল চালু করছি।"
+            _liveArcherReply.value = startMsg
+            voiceBridge.speak(startMsg)
+            com.example.service.AutonomousAgentBrain.launchBossOrder(
                 context = ctx,
                 bossOrder = cleanGoal,
                 apiKey = key,
                 openTerminal = true,
-                speakStartCue = true
+                onCompleted = { finalReport ->
+                    _liveArcherReply.value = finalReport
+                    voiceBridge.speak(finalReport)
+                }
             )
             return
         }
@@ -3453,19 +3118,47 @@ class OmniAgentViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
 
-        markAssignedTaskStarted(rawTrimmed, windowMs = 95_000L)
-        val ctx = getApplication<Application>().applicationContext
-        val key = (if (::multimodalLiveService.isInitialized) multimodalLiveService.currentApiKey() else "")
-            .ifBlank { _geminiApiKeyState.value }
-        viewModelScope.launch {
-            com.example.service.AutonomousAgentBrain.handleVoiceOrChatTurn(
-                context = ctx,
-                goal = rawTrimmed,
-                apiKey = key,
-                requestedMode = "AUTO",
-                fromVoice = false
-            )
+        markAssignedTaskStarted(rawTrimmed, windowMs = 45_000L)
+        val matchedPlaybook = com.example.service.SmartMemoryAndSelfUpdateEngine.findMatchingPlaybook(rawTrimmed)
+
+        val nowStr = SimpleDateFormat("hh:mm a, dd MMM yyyy", Locale.getDefault()).format(Date())
+        val hw = deviceExecutor.hardwareState.value
+        val acc = accessibilityState.value
+        val mainScreenActive = isMainScreenShareActive()
+        val canReadScreen = mainScreenActive || acc.isServiceEnabled
+        val contextualInput = buildString {
+            appendLine("Time: $nowStr | Battery: ${hw.batteryPercent}%")
+            appendLine(com.example.service.VoiceBiometricsEngine.buildLiveTurnSpeakerDirective())
+            appendLine("Main Screen Share Active: $mainScreenActive | Accessibility Screen Reader: ${acc.isServiceEnabled}")
+            if (matchedPlaybook != null) {
+                appendLine("LEARNED WORKFLOW PLAYBOOK MATCHED ('${matchedPlaybook.taskTitle}' in ${matchedPlaybook.targetAppOrSite}, executed ${matchedPlaybook.successCount}x): ${matchedPlaybook.steps.joinToString(" -> ")}")
+                appendLine("Follow these learned steps automatically while inspecting the live screen!")
+            }
+            if (canReadScreen) {
+                val activePkg = acc.currentForegroundPackage.ifBlank {
+                    com.example.service.ScreenMemory.currentPkg.ifBlank { "Archer HUD" }
+                }
+                appendLine("Active App: $activePkg")
+                if (acc.visibleScreenText.isNotBlank()) {
+                    appendLine("Live Screen Text: ${acc.visibleScreenText.take(600)}")
+                }
+                if (acc.visibleButtonsAndNodes.isNotEmpty()) {
+                    appendLine("Clickable Screen Nodes: ${acc.visibleButtonsAndNodes.take(18).joinToString(", ")}")
+                }
+                val liveElements = com.example.service.ScreenMemory.describeCurrent(24)
+                if (liveElements.isNotBlank()) {
+                    appendLine("Live UI Coordinates: $liveElements")
+                }
+            } else {
+                appendLine("Note: Both Screen Share and Accessibility Service are currently OFF.")
+            }
         }
+
+        multimodalLiveService.sendLiveMultimodalTurn(
+            userUtterance = rawTrimmed,
+            contextualDeviceState = contextualInput,
+            isFrontCamera = _isFrontCameraSelected.value
+        )
     }
 
     private fun stripActionTag(raw: String): String {
