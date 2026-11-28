@@ -1026,6 +1026,78 @@ object AutonomousAgentBrain {
                 Triple("adb $subCmd", r.exitCode, r.output)
             }
 
+            "workspace_list" -> {
+                val out = AntigravityFileAgent.listFiles(context)
+                AgentTerminalEngine.appendLine(TerminalLineKind.STDOUT, out, actor = "AGENT", exitCode = 0)
+                Triple("workspace_list", 0, out)
+            }
+
+            "workspace_read" -> {
+                val p = args.optString("path").ifBlank { "index.html" }
+                val startLine = args.optInt("start_line", 1)
+                val endLine = args.optInt("end_line", 250)
+                val out = AntigravityFileAgent.readFile(context, p, startLine, endLine)
+                Triple("workspace_read $p", if (out.startsWith("Read error") || out.startsWith("File not found")) 1 else 0, out)
+            }
+
+            "workspace_write" -> {
+                val p = args.optString("path").ifBlank { "index.html" }
+                val content = args.optString("content", "")
+                val expectedHash = args.optString("expected_hash", "")
+                val out = AntigravityFileAgent.writeFile(context, p, content, expectedHash)
+                val ec = if (out.startsWith("REJECTED") || out.startsWith("Write error")) 1 else 0
+                AgentTerminalEngine.appendLine(if (ec == 0) TerminalLineKind.STDOUT else TerminalLineKind.STDERR, out, actor = "AGENT", exitCode = ec)
+                Triple("workspace_write $p", ec, out)
+            }
+
+            "workspace_edit" -> {
+                val p = args.optString("path").ifBlank { "index.html" }
+                val target = args.optString("target", "")
+                val replacement = args.optString("replacement", "")
+                val out = AntigravityFileAgent.editFile(context, p, target, replacement)
+                val ec = if (out.startsWith("REJECTED") || out.startsWith("Edit error") || out.startsWith("File not found")) 1 else 0
+                AgentTerminalEngine.appendLine(if (ec == 0) TerminalLineKind.STDOUT else TerminalLineKind.STDERR, out, actor = "AGENT", exitCode = ec)
+                Triple("workspace_edit $p", ec, out)
+            }
+
+            "workspace_grep" -> {
+                val q = args.optString("query", "")
+                val out = AntigravityFileAgent.grepFiles(context, q)
+                Triple("workspace_grep $q", 0, out)
+            }
+
+            "workspace_checkpoint" -> {
+                val op = args.optString("op").ifBlank { "list" }.lowercase()
+                val cpId = args.optString("checkpoint_id", "")
+                val out = if (op == "restore" && cpId.isNotBlank()) {
+                    AntigravityFileAgent.restoreCheckpoint(context, cpId)
+                } else {
+                    val cps = AntigravityFileAgent.listCheckpoints(context)
+                    if (cps.isEmpty()) "No workspace checkpoints yet."
+                    else cps.joinToString("\n") { "- ${it.id} (${it.fileName} @ ${it.timestampLabel})" }
+                }
+                Triple("workspace_checkpoint $op", 0, out)
+            }
+
+            "antigravity_hub" -> {
+                val op = args.optString("op").ifBlank { "status" }.lowercase()
+                val out = when (op) {
+                    "login" -> AntigravityHubEngine.triggerHubLogin(context, args.optString("provider", "google")).fold(
+                        onSuccess = { "✅ Antigravity Hub login: $it" },
+                        onFailure = { "❌ Antigravity Hub login error: ${it.message}" }
+                    )
+                    "logout" -> AntigravityHubEngine.logoutHub(context).fold(
+                        onSuccess = { "✅ Antigravity Hub logged out" },
+                        onFailure = { "❌ Logout error: ${it.message}" }
+                    )
+                    else -> {
+                        AntigravityHubEngine.checkHubHealthAndAuth(context)
+                        AntigravityHubEngine.state.value.statusBn
+                    }
+                }
+                Triple("antigravity_hub $op", 0, out)
+            }
+
             "code_check" -> {
                 val file = args.optString("file_name").trim()
                 val cmd = if (file.isBlank()) "code check" else "code check \"$file\""
@@ -1266,7 +1338,7 @@ object AutonomousAgentBrain {
                {
                  "plan_steps_bn": ["optional 2-5 concise Bangla steps"],
                  "thought_bn": "Short clear Bangla thought",
-                 "tool": "one of: screen_read, screen_agent, install_app, web_search, memory_op, smart_routine, hardware_control, generate_image, timer_op, task_op, voice_settings, notification_assist, voice_biometrics, send_file, confirm_pending_save, self_update, write_live_content, code_patch, code_check, code_run, localhost_serve, bot_control, mcp_call, adb_exec, drive_ls, drive_search, drive_read, drive_write, drive_delete, github_repo, github_ls, github_read, msg_check, msg_reply, net_check, sys_check, purge_local, terminal_exec, finish",
+                 "tool": "one of: screen_read, screen_agent, install_app, web_search, memory_op, smart_routine, hardware_control, generate_image, timer_op, task_op, voice_settings, notification_assist, voice_biometrics, send_file, confirm_pending_save, self_update, write_live_content, code_patch, code_check, code_run, localhost_serve, bot_control, mcp_call, adb_exec, workspace_list, workspace_read, workspace_write, workspace_edit, workspace_grep, workspace_checkpoint, antigravity_hub, drive_ls, drive_search, drive_read, drive_write, drive_delete, github_repo, github_ls, github_read, msg_check, msg_reply, net_check, sys_check, purge_local, terminal_exec, finish",
                  "args": { ... },
                  "is_done": false,
                  "final_answer_bn": "Fill when is_done=true or tool=finish: crisp verified Bangla reply to speak aloud"
@@ -1286,6 +1358,8 @@ object AutonomousAgentBrain {
             - notification_assist: {"mode": "READ_NOTIFICATIONS|CHECK_OTP|PASTE_CONFIRMED_OTP|INLINE_REPLY", "app_or_sender": "...", "reply_text": "..."}
             - generate_image: {"prompt": "...", "edit_existing": "false|true"}
             - write_live_content: {"file_name": "index.html", "language": "HTML|JavaScript|Python|...", "code": "..."}
+            - workspace_list / workspace_grep / workspace_read / workspace_write / workspace_edit / workspace_checkpoint: Multi-file Antigravity IDE project ops with MD5 hash-lock & auto-checkpoints (args: path, content, expected_hash, target, replacement, query, op="list|restore", checkpoint_id)
+            - antigravity_hub: {"op": "status|login|logout", "provider": "google"}
             - localhost_serve: {"action": "publish|start|stop|route", "port": 8080, "file_name": "index.html", "content": "..."}
             - bot_control / mcp_call / adb_exec / drive_* / github_* / code_check / code_run / finish
         """.trimIndent()

@@ -1233,6 +1233,10 @@ fun AgentCommandScreen(
                     dismissedBrainGate = true
                     onOpenModal(JarvisNodeModal.MEMORY_AND_IDS)
                 },
+                onOpenAntigravityIde = {
+                    dismissedBrainGate = true
+                    onOpenModal(JarvisNodeModal.CODING_AND_ARGON)
+                },
                 onEnterApp = { dismissedBrainGate = true }
             )
         }
@@ -1593,6 +1597,7 @@ private fun StartupBrainOnboardingGate(
     onSaveGeminiKey: (String) -> Unit,
     onConnectDrive: () -> Unit,
     onOpenDriveSettings: () -> Unit,
+    onOpenAntigravityIde: () -> Unit,
     onEnterApp: () -> Unit
 ) {
     var keyDraft by rememberSaveable(geminiApiKey) { mutableStateOf(geminiApiKey) }
@@ -1758,6 +1763,21 @@ private fun StartupBrainOnboardingGate(
                             Text("Save AI Key", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                     }
+                }
+
+                Button(
+                    onClick = onOpenAntigravityIde,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF172554),
+                        contentColor = Color(0xFF00E5FF)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "⚡ Antigravity IDE, Hub & ADB সেটআপ খুলুন",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
 
                 Button(

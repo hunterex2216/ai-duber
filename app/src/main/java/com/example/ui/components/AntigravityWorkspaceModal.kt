@@ -177,6 +177,7 @@ fun AntigravityWorkspaceModal(
                         "FILES" to "📁 Files",
                         "EDITOR" to "📝 Editor",
                         "PREVIEW" to "🌐 Preview",
+                        "CHECKPOINTS" to "🕒 History",
                         "HUB_ADB" to "🔌 Hub & ADB"
                     ).forEach { (id, label) ->
                         val selected = activeTab == id
@@ -364,6 +365,57 @@ fun AntigravityWorkspaceModal(
                             )
                         }
 
+                        "CHECKPOINTS" -> {
+                            val checkpoints = remember(filesList, statusBanner) {
+                                com.example.service.AntigravityFileAgent.listCheckpoints(context)
+                            }
+                            if (checkpoints.isEmpty()) {
+                                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = "এখনো কোনো ফাইল চেকপয়েন্ট তৈরি হয়নি।",
+                                        color = Color(0xFF94A3B8),
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            } else {
+                                LazyColumn(
+                                    modifier = Modifier.fillMaxSize(),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    items(checkpoints) { cp ->
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = Color(0xFF101C33),
+                                            border = BorderStroke(1.dp, Color(0xFF334155)),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(10.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(cp.fileName, color = Color.White, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                                                    Text(cp.timestampLabel, color = Color(0xFF94A3B8), fontSize = 10.sp)
+                                                }
+                                                Button(
+                                                    onClick = {
+                                                        val msg = com.example.service.AntigravityFileAgent.restoreCheckpoint(context, cp.id)
+                                                        statusBanner = msg
+                                                        refreshFiles()
+                                                        selectedFile?.let { editorText = runCatching { it.readText() }.getOrDefault("") }
+                                                    },
+                                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00E5FF), contentColor = Color(0xFF050912))
+                                                ) {
+                                                    Text("Restore", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         "HUB_ADB" -> {
                             Column(
                                 modifier = Modifier
@@ -467,13 +519,26 @@ fun AntigravityWorkspaceModal(
                                                         val host = parts.getOrNull(0).orEmpty()
                                                         val port = parts.getOrNull(1)?.toIntOrNull() ?: 5555
                                                         HybridAdbBridgeEngine.saveLastWirelessTarget(context, host, port)
-                                                        HybridAdbBridgeEngine.autoConnectLocalOrLastWireless(context)
+                                                        val (_, msg) = HybridAdbBridgeEngine.connectWirelessAdb(context, adbTargetDraft.trim())
+                                                        adbOutput = msg
                                                     }
                                                 },
                                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF22C55E), contentColor = Color(0xFF050912)),
                                                 modifier = Modifier.weight(1f)
                                             ) {
                                                 Text("Connect ADB", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                            }
+                                            OutlinedButton(
+                                                onClick = {
+                                                    runCatching {
+                                                        val i = android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
+                                                        i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                        context.startActivity(i)
+                                                    }
+                                                },
+                                                border = BorderStroke(1.dp, Color(0xFF4ADE80))
+                                            ) {
+                                                Text("Wireless Debug", color = Color(0xFF4ADE80), fontSize = 11.sp)
                                             }
                                         }
                                         OutlinedTextField(
