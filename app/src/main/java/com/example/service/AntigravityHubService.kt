@@ -204,7 +204,14 @@ class AntigravityHubService : Service() {
             "workspace_list_files",
             "workspace_read_file",
             "workspace_write_file",
-            "android_perform_action"
+            "android_perform_action",
+            "terminal_exec",
+            "browser_navigate",
+            "browser_inspect_dom",
+            "browser_interact",
+            "adb_shell",
+            "drive_read_brain_memory",
+            "drive_save_brain_memory"
         )
 
         private val FALLBACK_PLANNER_MODELS = listOf(
@@ -264,6 +271,66 @@ class AntigravityHubService : Service() {
         private val _lastPreviewableHtmlPath = MutableStateFlow("")
         val lastPreviewableHtmlPath: StateFlow<String> = _lastPreviewableHtmlPath.asStateFlow()
 
+        private val _selectedModel = MutableStateFlow("auto")
+        val selectedModel: StateFlow<String> = _selectedModel.asStateFlow()
+
+        private val _availableModels = MutableStateFlow(
+            listOf("auto") + FALLBACK_PLANNER_MODELS.map { it.removePrefix("models/") }
+        )
+        val availableModels: StateFlow<List<String>> = _availableModels.asStateFlow()
+
+        private val _chatMessages = MutableStateFlow<List<AgentChatMessage>>(emptyList())
+        val chatMessages: StateFlow<List<AgentChatMessage>> = _chatMessages.asStateFlow()
+
+        fun setSelectedModel(modelId: String) {
+            val clean = modelId.trim().ifBlank { "auto" }
+            _selectedModel.value = clean
+            appendLog("[MODEL] Active planner model set to: $clean")
+        }
+
+        suspend fun refreshAvailableModels(context: Context) = withContext(Dispatchers.IO) {
+            AntigravityProviderRouter.initialize(context)
+            val key = resolveEffectiveGeminiApiKey(context)
+            val oauthBearer = AntigravityAuthManager.getValidGeminiBearerToken(context).orEmpty()
+            val discovered: List<String> = when {
+                key.isNotBlank() -> {
+                    val resolved = runCatching { GeminiModelResolver.resolve(key) }.getOrNull()
+                    resolved?.brain.orEmpty().map { it.removePrefix("models/") }
+                }
+                oauthBearer.isNotBlank() -> {
+                    fetchModelsWithOAuthBearer(oauthBearer)
+                }
+                else -> emptyList()
+            }
+            _availableModels.value = AntigravityProviderRouter.buildCombinedModelList(discovered)
+        }
+
+        private fun fetchModelsWithOAuthBearer(oauthBearer: String): List<String> = runCatching {
+            val conn = (URL("https://generativelanguage.googleapis.com/v1beta/models?pageSize=30").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 6000
+                readTimeout = 8000
+                setRequestProperty("Authorization", "Bearer $oauthBearer")
+            }
+            try {
+                if (conn.responseCode != 200) return@runCatching emptyList()
+                val arr = JSONObject(conn.inputStream.bufferedReader().readText()).optJSONArray("models")
+                    ?: return@runCatching emptyList()
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val name = obj.optString("name", "").removePrefix("models/")
+                        val methods = obj.optJSONArray("supportedGenerationMethods")?.toString().orEmpty()
+                        if (name.startsWith("gemini-") && methods.contains("generateContent")) {
+                            add(name)
+                        }
+                    }
+                }
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrDefault(emptyList())
+
         fun startHub(
             context: Context,
             externalMode: Boolean = _isExternalHubMode.value,
@@ -306,8 +373,99 @@ class AntigravityHubService : Service() {
             }
         }
 
+        fun initializeSessions(context: Context) {
+            appContextRef = context.applicationContext
+            val active = AntigravitySessionStore.initialize(context)
+            if (_chatMessages.value.isEmpty() && active.messages.isNotEmpty()) {
+                _chatMessages.value = active.messages
+            }
+            AntigravityQuotaTracker.initialize(context)
+            AntigravityGitEngine.refreshStatus(context)
+        }
+
+        fun startNewSession(context: Context, title: String = "") {
+            appContextRef = context.applicationContext
+            if (_chatMessages.value.isNotEmpty()) {
+                AntigravitySessionStore.saveActiveSessionMessages(context, _chatMessages.value, _selectedModel.value)
+            }
+            val created = AntigravitySessionStore.createNewSession(context, title)
+            _chatMessages.value = created.messages
+            appendLog("[SESSION] Started new session: ${created.title}")
+        }
+
+        fun switchSession(context: Context, sessionId: String) {
+            appContextRef = context.applicationContext
+            AntigravitySessionStore.saveActiveSessionMessages(context, _chatMessages.value, _selectedModel.value)
+            val target = AntigravitySessionStore.switchSession(context, sessionId) ?: return
+            _chatMessages.value = target.messages
+            if (target.modelId.isNotBlank()) {
+                _selectedModel.value = target.modelId
+            }
+            appendLog("[SESSION] Switched to: ${target.title}")
+        }
+
+        fun renameSession(context: Context, sessionId: String, title: String) {
+            AntigravitySessionStore.renameSession(context, sessionId, title)
+        }
+
+        fun deleteSession(context: Context, sessionId: String) {
+            appContextRef = context.applicationContext
+            val nextActive = AntigravitySessionStore.deleteSession(context, sessionId)
+            _chatMessages.value = nextActive.messages
+        }
+
+        fun revertFileDiff(context: Context, diff: FileDiffArtifact): String {
+            val path = diff.filePath.trim()
+            if (path.isBlank()) return "Invalid path"
+            val msg = if (diff.isNewFile || diff.previousContent == null) {
+                val ok = AntigravityRuntimeManager.deleteWorkspacePath(context, path)
+                if (ok) "Reverted (deleted new file) $path" else "Failed to delete $path"
+            } else {
+                val written = AntigravityRuntimeManager.writeWorkspaceFile(context, path, diff.previousContent)
+                if (written != null) "Reverted $path to pre-edit state" else "Failed to revert $path"
+            }
+            AntigravityGitEngine.refreshStatus(context, msg)
+            appendLog("[DIFF] ↩ $msg")
+            return msg
+        }
+
+        fun isTermuxInstalled(context: Context): Boolean {
+            return runCatching {
+                context.packageManager.getLaunchIntentForPackage("com.termux") != null
+            }.getOrDefault(false)
+        }
+
+        fun launchTermuxCompanion(context: Context): Pair<Boolean, String> {
+            val launchIntent = context.packageManager.getLaunchIntentForPackage("com.termux")
+                ?: return Pair(false, "Termux is not installed on this device. Built-in Kotlin Engine & Wireless ADB remain ready.")
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            return runCatching {
+                context.startActivity(launchIntent)
+                Pair(true, "Opened Termux companion. Run `agy --hub` on 127.0.0.1:1235 to attach External Hub mode.")
+            }.getOrElse {
+                Pair(false, "Unable to open Termux: ${it.message}")
+            }
+        }
+
         fun clearConsole() {
             _consoleLines.value = emptyList()
+            _chatMessages.value = emptyList()
+            AntigravitySessionStore.saveActiveSessionMessages(appContextRef, emptyList(), _selectedModel.value)
+        }
+
+        private fun nowTimeStr(): String = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+
+        private fun upsertAssistantMessage(
+            assistantId: String,
+            transform: (AgentChatMessage) -> AgentChatMessage
+        ) {
+            _chatMessages.update { list ->
+                list.map { msg -> if (msg.id == assistantId) transform(msg) else msg }
+            }
+            val latest = _chatMessages.value
+            if (latest.lastOrNull()?.isStreaming == false) {
+                AntigravitySessionStore.saveActiveSessionMessages(appContextRef, latest, _selectedModel.value)
+            }
         }
 
         fun approvePendingAction() {
@@ -396,20 +554,54 @@ class AntigravityHubService : Service() {
 
             resolvePendingApproval(approved = false, source = "new task")
             activeTaskJob?.cancel()
+
+            val userMsgId = "usr_${System.currentTimeMillis()}_${rpcSeq.getAndIncrement()}"
+            val assistantMsgId = "ast_${System.currentTimeMillis()}_${rpcSeq.getAndIncrement()}"
+            val ts = nowTimeStr()
+            _chatMessages.update { cur ->
+                (cur + AgentChatMessage(
+                    id = userMsgId,
+                    isUser = true,
+                    text = clean,
+                    timestamp = ts
+                ) + AgentChatMessage(
+                    id = assistantMsgId,
+                    isUser = false,
+                    text = "Thinking & planning...",
+                    timestamp = ts,
+                    modelUsed = _selectedModel.value,
+                    isStreaming = true
+                )).takeLast(60)
+            }
+
             activeTaskJob = scope.launch {
                 _isTaskRunning.value = true
                 _activeTaskLabel.value = clean.take(64)
                 appendLog("[TASK] ▶ $clean")
                 try {
                     if (_isExternalHubMode.value) {
-                        dispatchToExternalHub(clean)
+                        val reply = dispatchToExternalHub(clean)
+                        upsertAssistantMessage(assistantMsgId) {
+                            it.copy(
+                                text = reply,
+                                mermaidBlocks = AntigravityChatArtifacts.extractMermaidBlocks(reply),
+                                isStreaming = false
+                            )
+                        }
                     } else {
-                        executeInBuiltInHub(appCtx, clean)
+                        executeInBuiltInHub(appCtx, clean, assistantMsgId)
                     }
                 } catch (_: CancellationException) {
                     appendLog("[HUB] Task cancelled.")
+                    upsertAssistantMessage(assistantMsgId) {
+                        it.copy(text = "⏹ Task cancelled by user.", isStreaming = false)
+                    }
                 } catch (e: Exception) {
-                    appendLog("[ERR] Task error: ${e.message ?: e.javaClass.simpleName}")
+                    val errText = "Task error: ${e.message ?: e.javaClass.simpleName}"
+                    appendLog("[ERR] $errText")
+                    upsertAssistantMessage(assistantMsgId) {
+                        it.copy(text = errText, isStreaming = false)
+                    }
                 } finally {
                     synchronized(approvalLock) {
                         pendingApprovalDeferred?.cancel()
@@ -419,6 +611,88 @@ class AntigravityHubService : Service() {
                     _isTaskRunning.value = false
                     _activeTaskLabel.value = ""
                 }
+            }
+        }
+
+        /**
+         * Hybrid Voice Delegation Entrypoint called directly by `MultimodalLiveService` when
+         * the user asks for coding, ADB/device automation, browser tasks, shell execution, or
+         * Google Drive Brain memory operations. Runs the full Antigravity Main Brain loop and
+         * returns the concise summary so Multimodal Live speaks it naturally.
+         */
+        suspend fun executeDelegatedVoiceTask(
+            context: Context,
+            goal: String,
+            geminiApiKey: String = ""
+        ): String = withContext(Dispatchers.IO) {
+            val clean = goal.trim()
+            if (clean.isBlank()) return@withContext "Empty delegated goal."
+            val appCtx = context.applicationContext
+            appContextRef = appCtx
+            if (geminiApiKey.isNotBlank()) {
+                cachedGeminiApiKey = geminiApiKey
+            }
+            AntigravityAuthManager.initialize(appCtx)
+            AntigravityProviderRouter.initialize(appCtx)
+            AntigravityAdbBridge.initialize(appCtx)
+            ArcherMultimodalMcpServer.start(appCtx)
+            if (!_isHubRunning.value) {
+                startHub(appCtx, externalMode = _isExternalHubMode.value, geminiApiKey = cachedGeminiApiKey)
+            }
+
+            val userMsgId = "usr_voice_${System.currentTimeMillis()}_${rpcSeq.getAndIncrement()}"
+            val assistantMsgId = "ast_voice_${System.currentTimeMillis()}_${rpcSeq.getAndIncrement()}"
+            val ts = nowTimeStr()
+            _chatMessages.update { cur ->
+                (cur + AgentChatMessage(
+                    id = userMsgId,
+                    isUser = true,
+                    text = "🎙️ $clean",
+                    timestamp = ts
+                ) + AgentChatMessage(
+                    id = assistantMsgId,
+                    isUser = false,
+                    text = "Antigravity Main Brain running delegated voice task...",
+                    timestamp = ts,
+                    modelUsed = _selectedModel.value,
+                    isStreaming = true
+                )).takeLast(60)
+            }
+
+            _isTaskRunning.value = true
+            _activeTaskLabel.value = "🎙️ ${clean.take(54)}"
+            appendLog("[LIVE->BRAIN] 🎙️ Delegated voice task: $clean")
+            try {
+                if (_isExternalHubMode.value) {
+                    val reply = dispatchToExternalHub(clean)
+                    upsertAssistantMessage(assistantMsgId) {
+                        it.copy(
+                            text = reply,
+                            mermaidBlocks = AntigravityChatArtifacts.extractMermaidBlocks(reply),
+                            isStreaming = false
+                        )
+                    }
+                    reply
+                } else {
+                    val token = ArcherMultimodalMcpServer.getOrCreateBearerToken(appCtx)
+                    runAutonomousReActLoop(
+                        context = appCtx,
+                        userPrompt = clean,
+                        bearerToken = token,
+                        assistantMsgId = assistantMsgId,
+                        autoSpeakSummary = false // Multimodal Live speaks the returned tool result directly
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val err = "Antigravity Brain error: ${e.message ?: e.javaClass.simpleName}"
+                appendLog("[ERR] $err")
+                upsertAssistantMessage(assistantMsgId) { it.copy(text = err, isStreaming = false) }
+                err
+            } finally {
+                _isTaskRunning.value = false
+                _activeTaskLabel.value = ""
             }
         }
 
@@ -509,21 +783,47 @@ class AntigravityHubService : Service() {
         // BUILT-IN HUB AUTONOMOUS 8-STEP REACT LOOP + HYBRID VOICE/INLINE GUARD
         // -----------------------------------------------------------------------------------------
 
-        private suspend fun executeInBuiltInHub(context: Context, prompt: String) {
+        private suspend fun executeInBuiltInHub(
+            context: Context,
+            prompt: String,
+            assistantMsgId: String
+        ) {
             val lower = prompt.lowercase(Locale.ROOT).trim()
             val token = ArcherMultimodalMcpServer.getOrCreateBearerToken(context)
+
+            fun finishDirectTool(toolLabel: String, resultText: String) {
+                appendLog("[OK] ${resultText.take(900)}")
+                upsertAssistantMessage(assistantMsgId) {
+                    it.copy(
+                        text = resultText,
+                        modelUsed = "MCP Direct",
+                        steps = listOf(AgentStepTrace(1, "Direct MCP command", toolLabel, prompt, resultText.take(400))),
+                        mermaidBlocks = AntigravityChatArtifacts.extractMermaidBlocks(resultText),
+                        isStreaming = false
+                    )
+                }
+            }
 
             when {
                 lower == "/status" || lower == "status" || lower == "get_archer_status" -> {
                     appendLog("[MCP] Calling get_archer_status -> 127.0.0.1:1236/mcp")
-                    val res = callLocalArcherMcpTool(token, "get_archer_status", JSONObject())
-                    appendLog("[OK] $res")
+                    finishDirectTool("get_archer_status", callLocalArcherMcpTool(token, "get_archer_status", JSONObject()))
                 }
 
                 lower == "/files" || lower == "/ls" -> {
                     appendLog("[MCP] Calling workspace_list_files -> 127.0.0.1:1236/mcp")
-                    val res = callLocalArcherMcpTool(token, "workspace_list_files", JSONObject())
-                    appendLog("[OK] $res")
+                    finishDirectTool("workspace_list_files", callLocalArcherMcpTool(token, "workspace_list_files", JSONObject()))
+                }
+
+                lower == "/dom" -> {
+                    appendLog("[MCP] Calling browser_inspect_dom -> 127.0.0.1:1236/mcp")
+                    finishDirectTool("browser_inspect_dom", callLocalArcherMcpTool(token, "browser_inspect_dom", JSONObject()))
+                }
+
+                lower.startsWith("/sh ") -> {
+                    val cmd = prompt.substringAfter(" ").trim()
+                    appendLog("[MCP] Calling terminal_exec -> 127.0.0.1:1236/mcp")
+                    finishDirectTool("terminal_exec", callLocalArcherMcpTool(token, "terminal_exec", JSONObject().put("command", cmd)))
                 }
 
                 lower.startsWith("/see") || lower == "see screen" || lower == "multimodal_see_screen" -> {
@@ -533,43 +833,61 @@ class AntigravityHubService : Service() {
                         else -> "auto"
                     }
                     appendLog("[MCP] Calling multimodal_see_screen(mode=$mode) -> 127.0.0.1:1236/mcp")
-                    val res = callLocalArcherMcpTool(token, "multimodal_see_screen", JSONObject().put("mode", mode))
-                    appendLog("[OK] ${res.take(900)}")
+                    finishDirectTool("multimodal_see_screen", callLocalArcherMcpTool(token, "multimodal_see_screen", JSONObject().put("mode", mode)))
                 }
 
                 lower.startsWith("/speak ") -> {
                     val msg = prompt.substringAfter(" ").trim()
                     appendLog("[MCP] Calling multimodal_speak -> 127.0.0.1:1236/mcp")
-                    val res = callLocalArcherMcpTool(token, "multimodal_speak", JSONObject().put("message", msg))
-                    appendLog("[OK] $res")
+                    finishDirectTool("multimodal_speak", callLocalArcherMcpTool(token, "multimodal_speak", JSONObject().put("message", msg)))
                 }
 
                 lower.startsWith("/ask ") -> {
                     val msg = prompt.substringAfter(" ").trim()
                     appendLog("[MCP] Calling multimodal_speak_and_listen -> 127.0.0.1:1236/mcp")
-                    val res = callLocalArcherMcpTool(
-                        token,
+                    finishDirectTool(
                         "multimodal_speak_and_listen",
-                        JSONObject().put("message", msg).put("timeout_ms", 20000)
+                        callLocalArcherMcpTool(
+                            token,
+                            "multimodal_speak_and_listen",
+                            JSONObject().put("message", msg).put("timeout_ms", 20000)
+                        )
                     )
-                    appendLog("[OK] $res")
                 }
 
                 lower.startsWith("/sys ") -> {
                     val tokens = prompt.substringAfter(" ").trim().split(Regex("\\s+")).filter { it.isNotBlank() }
-                    runCatching {
+                    val out = runCatching {
                         val pb = AntigravityRuntimeManager.buildSandboxProcess(context, tokens)
                         val proc = pb.start()
                         val output = proc.inputStream.bufferedReader().readText().trim().take(1200)
                         proc.waitFor()
-                        appendLog("[SANDBOX] ${output.ifBlank { "(no output)" }}")
-                    }.onFailure { err ->
-                        appendLog("[ERR] ${err.message}")
-                    }
+                        output.ifBlank { "(no output)" }
+                    }.getOrElse { err -> "Error: ${err.message}" }
+                    finishDirectTool("sandbox_sys", out)
+                }
+
+                lower.startsWith("/adb ") -> {
+                    val cmd = prompt.substringAfter(" ").trim()
+                    appendLog("[MCP] Calling adb_shell -> 127.0.0.1:1236/mcp")
+                    finishDirectTool("adb_shell", callLocalArcherMcpTool(token, "adb_shell", JSONObject().put("command", cmd)))
+                }
+
+                lower == "/drive" || lower.startsWith("/drive ") -> {
+                    val q = prompt.substringAfter(" ", "").trim().ifBlank { "RECENT" }
+                    appendLog("[MCP] Calling drive_read_brain_memory($q) -> 127.0.0.1:1236/mcp")
+                    finishDirectTool("drive_read_brain_memory", callLocalArcherMcpTool(token, "drive_read_brain_memory", JSONObject().put("query", q)))
+                }
+
+                lower == "/logout" || lower == "logout" -> {
+                    val prev = AntigravityAuthManager.state.value.activeAccount?.email.orEmpty()
+                    AntigravityAuthManager.signOut(context)
+                    val msg = if (prev.isNotBlank()) "Signed out of $prev and wiped synced CLI OAuth credentials." else "No active Antigravity account to sign out."
+                    finishDirectTool("antigravity_logout", msg)
                 }
 
                 else -> {
-                    runAutonomousReActLoop(context, prompt, token)
+                    runAutonomousReActLoop(context, prompt, token, assistantMsgId, autoSpeakSummary = true)
                 }
             }
         }
@@ -577,18 +895,49 @@ class AntigravityHubService : Service() {
         private suspend fun runAutonomousReActLoop(
             context: Context,
             userPrompt: String,
-            bearerToken: String
-        ) {
+            bearerToken: String,
+            assistantMsgId: String,
+            autoSpeakSummary: Boolean = true
+        ): String {
+            AntigravityProviderRouter.initialize(context)
+            AntigravityAdbBridge.initialize(context)
+
+            val selectedModelId = _selectedModel.value.trim()
+            val targetProvider = AntigravityProviderRouter.resolveProviderForModel(selectedModelId)
+            val oauthBearer = AntigravityAuthManager.getValidGeminiBearerToken(context).orEmpty()
             val apiKey = resolveEffectiveGeminiApiKey(context)
-            if (apiKey.isBlank()) {
-                appendLog("[ERR] Gemini API key is not set. Add your API key in Archer AI Settings to run Built-in Autonomous tasks.")
-                return
+            val externalProviderKey = if (targetProvider != AntigravityAiProvider.GEMINI) {
+                AntigravityProviderRouter.getProviderApiKey(context, targetProvider)
+            } else ""
+
+            if (targetProvider == AntigravityAiProvider.GEMINI && oauthBearer.isBlank() && apiKey.isBlank()) {
+                val msg = "Sign in with your Google Account in the Account tab (or add a Gemini / Claude / OpenAI / OpenRouter API key) to run Autonomous tasks."
+                appendLog("[ERR] $msg")
+                upsertAssistantMessage(assistantMsgId) { it.copy(text = msg, isStreaming = false) }
+                return msg
+            }
+            if (targetProvider != AntigravityAiProvider.GEMINI && externalProviderKey.isBlank()) {
+                val msg = "${targetProvider.displayName} API key is missing. Add it in Account & Models tab or switch back to Gemini."
+                appendLog("[ERR] $msg")
+                upsertAssistantMessage(assistantMsgId) { it.copy(text = msg, isStreaming = false) }
+                return msg
             }
 
-            appendLog("[AGY] Initializing 8-step Autonomous Loop (MCP :1236 + Workspace)...")
-            withContext(Dispatchers.IO) {
-                runCatching { GeminiModelResolver.resolve(apiKey) }
+            val authLabel = when {
+                targetProvider != AntigravityAiProvider.GEMINI -> "${targetProvider.displayName} ($selectedModelId)"
+                oauthBearer.isNotBlank() -> "Google OAuth (${AntigravityAuthManager.state.value.activeAccount?.email.orEmpty()})"
+                else -> "Gemini API Key"
             }
+            val driveBrainContext = GoogleDriveMemorySyncService.buildLiveCloudBrainContextForPrompt().take(1600)
+            val adbStatusLine = AntigravityAdbBridge.state.value.let { st ->
+                if (st.status == AdbConnectionStatus.CONNECTED) {
+                    "CONNECTED (${st.host}:${st.port} • ${st.deviceBanner})"
+                } else {
+                    "DISCONNECTED (Accessibility Service fallback active)"
+                }
+            }
+            appendLog("[BRAIN] Unified Main Brain via $authLabel • 15 MCP Tools • Drive Auto-Loaded • ADB: ${if (AntigravityAdbBridge.isConnected()) "ON" else "Fallback"}")
+            refreshAvailableModels(context)
 
             val workspaceFiles = AntigravityRuntimeManager.listAllWorkspaceFilesRecursive(context)
                 .take(40)
@@ -596,27 +945,97 @@ class AntigravityHubService : Service() {
                 .ifBlank { "(empty workspace)" }
 
             val stepHistory = mutableListOf<String>()
+            val stepTraces = mutableListOf<AgentStepTrace>()
+            val diffArtifacts = mutableListOf<FileDiffArtifact>()
+            val subagentEvents = mutableListOf<SubagentEvent>()
             var completedSummary: String? = null
+            var lastModelUsed = selectedModelId
+
+            fun roleForTool(tool: String): SubagentRole = when (tool) {
+                "workspace_read_file", "workspace_write_file", "workspace_list_files" -> SubagentRole.CODER
+                "terminal_exec", "adb_shell", "android_perform_action" -> SubagentRole.SHELL_ADB
+                "browser_navigate", "browser_inspect_dom", "browser_click", "browser_type", "browser_eval_js" -> SubagentRole.BROWSER
+                "drive_read_brain_memory", "drive_save_brain_memory" -> SubagentRole.DRIVE_BRAIN
+                "multimodal_speak", "multimodal_see_screen" -> SubagentRole.VOICE_BRIDGE
+                else -> SubagentRole.PLANNER
+            }
+
+            fun upsertSubagent(event: SubagentEvent) {
+                val idx = subagentEvents.indexOfFirst { it.id == event.id }
+                if (idx >= 0) subagentEvents[idx] = event else subagentEvents.add(event)
+            }
 
             for (step in 1..MAX_AUTONOMOUS_STEPS) {
                 if (!currentCoroutineContext().isActive) throw CancellationException()
 
+                val plannerId = "plan_$step"
+                val planStart = System.currentTimeMillis()
+                upsertSubagent(
+                    SubagentEvent(
+                        id = plannerId,
+                        role = SubagentRole.PLANNER,
+                        toolName = "step_$step",
+                        status = SubagentStatus.RUNNING,
+                        detail = "Analyzing goal & workspace"
+                    )
+                )
                 appendLog("[STEP $step/$MAX_AUTONOMOUS_STEPS] Planning next action...")
-                val rawDecision = callGeminiAutonomousStep(
+                upsertAssistantMessage(assistantMsgId) {
+                    it.copy(
+                        text = "Step $step/$MAX_AUTONOMOUS_STEPS — streaming thought...",
+                        streamingThought = "Evaluating workspace state, Drive memory & MCP tools (step $step/$MAX_AUTONOMOUS_STEPS)...",
+                        modelUsed = lastModelUsed,
+                        steps = stepTraces.toList(),
+                        diffs = diffArtifacts.toList(),
+                        subagents = subagentEvents.toList(),
+                        isStreaming = true
+                    )
+                }
+
+                val stepPair = callUnifiedAutonomousStep(
+                    context = context,
+                    provider = targetProvider,
+                    selectedModel = selectedModelId,
                     apiKey = apiKey,
+                    oauthBearer = oauthBearer,
                     userGoal = userPrompt,
                     workspaceListing = workspaceFiles,
+                    driveBrainContext = driveBrainContext,
+                    adbStatusLine = adbStatusLine,
                     history = stepHistory,
                     stepIndex = step
                 )
 
-                if (rawDecision.isNullOrBlank()) {
-                    appendLog("[ERR] Step $step: Empty or unreachable Gemini planner response.")
+                val planElapsed = System.currentTimeMillis() - planStart
+                if (stepPair == null || stepPair.second.isBlank()) {
+                    upsertSubagent(
+                        SubagentEvent(
+                            id = plannerId,
+                            role = SubagentRole.PLANNER,
+                            toolName = "step_$step",
+                            status = SubagentStatus.FAILED,
+                            latencyMs = planElapsed,
+                            detail = "Planner unreachable"
+                        )
+                    )
+                    appendLog("[ERR] Step $step: Empty or unreachable AI planner response.")
                     break
                 }
+                lastModelUsed = stepPair.first.removePrefix("models/")
+                val rawDecision = stepPair.second
 
                 val decisionJson = extractJsonObject(rawDecision)
                 if (decisionJson == null) {
+                    upsertSubagent(
+                        SubagentEvent(
+                            id = plannerId,
+                            role = SubagentRole.PLANNER,
+                            toolName = "step_$step",
+                            status = SubagentStatus.FAILED,
+                            latencyMs = planElapsed,
+                            detail = "Malformed JSON"
+                        )
+                    )
                     appendLog("[ERR] Step $step: Could not parse JSON action from model response.")
                     stepHistory.add("Step $step invalid output: ${rawDecision.take(300)}. Reply ONLY with valid JSON.")
                     continue
@@ -624,6 +1043,16 @@ class AntigravityHubService : Service() {
 
                 val thought = decisionJson.optString("thought", "").trim()
                 val done = decisionJson.optBoolean("done", false)
+                upsertSubagent(
+                    SubagentEvent(
+                        id = plannerId,
+                        role = SubagentRole.PLANNER,
+                        toolName = "step_$step",
+                        status = SubagentStatus.DONE,
+                        latencyMs = planElapsed,
+                        detail = thought.take(64).ifBlank { "Planned step $step" }
+                    )
+                )
                 if (thought.isNotBlank()) {
                     appendLog("[STEP $step/$MAX_AUTONOMOUS_STEPS] 💭 ${thought.take(180)}")
                 }
@@ -642,16 +1071,40 @@ class AntigravityHubService : Service() {
                 }
 
                 val arguments = decisionJson.optJSONObject("arguments") ?: JSONObject()
+                val toolSubId = "tool_${step}_$toolName"
+                val toolRole = roleForTool(toolName)
+                val toolStart = System.currentTimeMillis()
+                upsertSubagent(
+                    SubagentEvent(
+                        id = toolSubId,
+                        role = toolRole,
+                        toolName = toolName,
+                        status = SubagentStatus.RUNNING,
+                        detail = summarizeArgs(toolName, arguments).take(60)
+                    )
+                )
+                upsertAssistantMessage(assistantMsgId) {
+                    it.copy(
+                        text = thought.ifBlank { "Running ${toolRole.displayName}: $toolName..." },
+                        streamingThought = thought,
+                        modelUsed = lastModelUsed,
+                        steps = stepTraces.toList(),
+                        diffs = diffArtifacts.toList(),
+                        subagents = subagentEvents.toList(),
+                        isStreaming = true
+                    )
+                }
 
                 // Hybrid Ask-Before-Save & Action Guard:
-                // 1) Overwriting an EXISTING file via workspace_write_file
-                // 2) Performing any live UI action via android_perform_action
                 val needsApproval = when (toolName) {
                     "workspace_write_file" -> {
                         val relPath = arguments.optString("relative_path", "").trim()
                         relPath.isNotBlank() && AntigravityRuntimeManager.workspaceFileExists(context, relPath)
                     }
-                    "android_perform_action" -> true
+                    "android_perform_action", "adb_shell", "drive_save_brain_memory" -> true
+                    "terminal_exec" -> AntigravityTerminalEngine.isCommandPotentiallyMutating(
+                        arguments.optString("command", "")
+                    )
                     else -> false
                 }
 
@@ -662,6 +1115,18 @@ class AntigravityHubService : Service() {
                         arguments = arguments
                     )
                     if (!approved) {
+                        val rejObs = "Rejected by user."
+                        upsertSubagent(
+                            SubagentEvent(
+                                id = toolSubId,
+                                role = toolRole,
+                                toolName = toolName,
+                                status = SubagentStatus.BLOCKED,
+                                latencyMs = System.currentTimeMillis() - toolStart,
+                                detail = "Rejected by user"
+                            )
+                        )
+                        stepTraces.add(AgentStepTrace(step, thought, toolName, summarizeArgs(toolName, arguments), rejObs))
                         stepHistory.add(
                             "Step $step: User REJECTED execution of $toolName(${summarizeArgs(toolName, arguments)}). " +
                                 "Do not retry the exact same rejected action without user consent; finish cleanly or adjust."
@@ -670,10 +1135,60 @@ class AntigravityHubService : Service() {
                     }
                 }
 
+                // Capture pre-write file snapshot for automatic git-style unified diff artifact!
+                val preWriteRelPath = if (toolName == "workspace_write_file") {
+                    arguments.optString("relative_path", "").trim()
+                } else ""
+                val preWriteContent: String? = if (preWriteRelPath.isNotBlank() &&
+                    AntigravityRuntimeManager.workspaceFileExists(context, preWriteRelPath)
+                ) {
+                    val (ok, oldText) = AntigravityRuntimeManager.readWorkspaceFile(context, preWriteRelPath)
+                    if (ok) oldText else null
+                } else null
+
                 appendLog("[MCP] Step $step -> $toolName(${summarizeArgs(toolName, arguments)})")
                 val observation = callLocalArcherMcpTool(bearerToken, toolName, arguments)
+                val toolElapsed = System.currentTimeMillis() - toolStart
                 val compactObs = observation.take(1800)
                 appendLog("[STEP $step/$MAX_AUTONOMOUS_STEPS] Result: ${compactObs.replace('\n', ' ').take(240)}")
+
+                if (toolName == "workspace_write_file" && preWriteRelPath.isNotBlank()) {
+                    val newContent = arguments.optString("content", "")
+                    val diff = AntigravityChatArtifacts.computeUnifiedDiff(preWriteRelPath, preWriteContent, newContent)
+                    diffArtifacts.add(diff)
+                    AntigravityGitEngine.refreshStatus(context)
+                }
+
+                upsertSubagent(
+                    SubagentEvent(
+                        id = toolSubId,
+                        role = toolRole,
+                        toolName = toolName,
+                        status = SubagentStatus.DONE,
+                        latencyMs = toolElapsed,
+                        detail = summarizeArgs(toolName, arguments).take(60)
+                    )
+                )
+                stepTraces.add(
+                    AgentStepTrace(
+                        stepIndex = step,
+                        thought = thought,
+                        toolName = toolName,
+                        argsSummary = summarizeArgs(toolName, arguments),
+                        observation = compactObs.take(400)
+                    )
+                )
+                upsertAssistantMessage(assistantMsgId) {
+                    it.copy(
+                        text = thought.ifBlank { "Executed $toolName..." },
+                        streamingThought = thought,
+                        modelUsed = lastModelUsed,
+                        steps = stepTraces.toList(),
+                        diffs = diffArtifacts.toList(),
+                        subagents = subagentEvents.toList(),
+                        isStreaming = true
+                    )
+                }
 
                 stepHistory.add(
                     "Step $step called $toolName(${summarizeArgs(toolName, arguments)}) -> Observation: $compactObs"
@@ -681,20 +1196,33 @@ class AntigravityHubService : Service() {
             }
 
             val finalMsg = completedSummary
-                ?: "Completed autonomous run (reached max $MAX_AUTONOMOUS_STEPS steps). Check Console or Files & Code tab."
+                ?: "Completed autonomous run (reached max $MAX_AUTONOMOUS_STEPS steps). Check Editor, Git, Terminal, or Browser tab."
             appendLog("[OK] $finalMsg")
+            upsertAssistantMessage(assistantMsgId) {
+                it.copy(
+                    text = finalMsg,
+                    streamingThought = "",
+                    modelUsed = lastModelUsed,
+                    steps = stepTraces.toList(),
+                    diffs = diffArtifacts.toList(),
+                    subagents = subagentEvents.toList(),
+                    mermaidBlocks = AntigravityChatArtifacts.extractMermaidBlocks(finalMsg),
+                    isStreaming = false
+                )
+            }
 
-            // If Multimodal Live is active & speaker unmuted, announce the concise summary naturally.
+            // If Multimodal Live is active & speaker unmuted and we weren't already called from Live's tool handler, speak summary.
             val liveActiveAndUnmuted = MultimodalAgentBridge.getAttachedLiveService()?.state?.value?.let {
                 it.isWebSocketConnected && !it.isSpeakerMuted
             } == true
-            if (liveActiveAndUnmuted && finalMsg.isNotBlank()) {
+            if (autoSpeakSummary && liveActiveAndUnmuted && finalMsg.isNotBlank()) {
                 callLocalArcherMcpTool(
                     bearerToken,
                     "multimodal_speak",
                     JSONObject().put("message", finalMsg.take(260))
                 )
             }
+            return finalMsg
         }
 
         private suspend fun requestHybridUserApproval(
@@ -722,9 +1250,37 @@ class AntigravityHubService : Service() {
                         else -> "System action '$act'"
                     }
                     Triple(
-                        "Approve Android UI Action?",
+                        "Approve Android / ADB Action?",
                         targetDesc,
                         "Agent wants to perform: $targetDesc. Say yes to approve or no to cancel."
+                    )
+                }
+
+                "adb_shell" -> {
+                    val cmd = arguments.optString("command", "").trim()
+                    Triple(
+                        "Approve Wireless ADB Command?",
+                        "Run ADB shell: ${cmd.take(110)}",
+                        "Agent wants to run Wireless ADB command $cmd. Say yes to approve or no to cancel."
+                    )
+                }
+
+                "drive_save_brain_memory" -> {
+                    val titleStr = arguments.optString("title", "memory").trim()
+                    val cat = arguments.optString("category", "memory").trim()
+                    Triple(
+                        "Ask-Before-Save: Google Drive Brain?",
+                        "Save '$titleStr' ($cat) to Google Drive /AI_OS_Memory.",
+                        "Should I save $titleStr into your Google Drive Brain memory? Say yes to save or no to cancel."
+                    )
+                }
+
+                "terminal_exec" -> {
+                    val cmd = arguments.optString("command", "").trim()
+                    Triple(
+                        "Approve Shell Command?",
+                        "Run shell command: ${cmd.take(100)}",
+                        "Agent wants to run shell command $cmd. Say yes to approve or no to cancel."
                     )
                 }
 
@@ -804,45 +1360,62 @@ class AntigravityHubService : Service() {
             return null
         }
 
-        private suspend fun callGeminiAutonomousStep(
+        private suspend fun callUnifiedAutonomousStep(
+            context: Context,
+            provider: AntigravityAiProvider,
+            selectedModel: String,
             apiKey: String,
+            oauthBearer: String,
             userGoal: String,
             workspaceListing: String,
+            driveBrainContext: String,
+            adbStatusLine: String,
             history: List<String>,
             stepIndex: Int
-        ): String? = withContext(Dispatchers.IO) {
-            val models = (GeminiModelResolver.cached?.brain.orEmpty().take(3) + FALLBACK_PLANNER_MODELS).distinct()
-
+        ): Pair<String, String>? = withContext(Dispatchers.IO) {
             val systemPrompt = """
-                You are Archer Antigravity, an autonomous Android coding & device-control agent running locally inside Archer AI.
+                You are Archer Antigravity, the Unified Main Brain of Archer AI (Android Voice Assistant + AntiGem Mobile IDE + Wireless ADB + Google Drive Cloud Brain).
+                You speak, listen, and see through Archer AI's Multimodal Live API, control Android via Wireless ADB + Accessibility, and persist long-term memory in Google Drive (/AI_OS_Memory).
                 You MUST respond with STRICT valid JSON ONLY (no markdown, no explanation outside JSON).
 
-                Available local MCP tools:
+                Available local MCP tools (15 tools):
                 1. "workspace_list_files": {"relative_path": ""} — list files inside sandbox workspace.
                 2. "workspace_read_file": {"relative_path": "index.html"} — read a UTF-8 file from sandbox workspace.
                 3. "workspace_write_file": {"relative_path": "index.html", "content": "..."} — create or overwrite a file in sandbox workspace.
-                4. "multimodal_see_screen": {"mode": "auto"} — inspect current Android screen ("auto", "fast_ui_tree", or "live_screen").
-                5. "multimodal_speak": {"message": "..."} — speak naturally to the user via Multimodal Live.
-                6. "multimodal_speak_and_listen": {"message": "...", "timeout_ms": 18000} — ask the user a question and get their spoken reply.
-                7. "get_archer_status": {} — read live Archer AI connection and sensor status.
-                8. "android_perform_action": {"action": "tap"|"swipe"|"back"|"home"|"launch_app", "x": 0, "y": 0, "end_x": 0, "end_y": 0, "package_name": ""} — interact with Android UI (requires user approval).
+                4. "terminal_exec": {"command": "ls -la", "timeout_ms": 12000} — run a POSIX shell command inside sandbox workspace.
+                5. "browser_navigate": {"url": "index.html"} — navigate the built-in browser to a workspace HTML file, localhost server, or HTTPS URL.
+                6. "browser_inspect_dom": {} — inspect live DOM title, text, interactive CSS selectors, and JS console errors in the built-in browser.
+                7. "browser_interact": {"action": "click"|"type"|"eval_js", "selector": "#btn", "text": "", "script": ""} — click, type, or run JS in the built-in browser.
+                8. "multimodal_see_screen": {"mode": "auto"} — inspect current Android screen ("auto", "fast_ui_tree", or "live_screen").
+                9. "multimodal_speak": {"message": "..."} — speak naturally to the user via Multimodal Live.
+                10. "multimodal_speak_and_listen": {"message": "...", "timeout_ms": 18000} — ask the user a question and get their spoken reply.
+                11. "get_archer_status": {} — read live Archer AI connection and sensor status.
+                12. "android_perform_action": {"action": "tap"|"swipe"|"back"|"home"|"recents"|"text"|"launch_app"|"ui_dump", "x": 0, "y": 0, "end_x": 0, "end_y": 0, "text": "", "package_name": ""} — unified Wireless ADB + Accessibility device control (requires approval).
+                13. "adb_shell": {"command": "dumpsys battery", "timeout_ms": 12000} — run real Wireless ADB TCP shell command (requires approval).
+                14. "drive_read_brain_memory": {"query": "RECENT"} — read/search Google Drive /AI_OS_Memory brain storage.
+                15. "drive_save_brain_memory": {"title": "note.md", "content": "...", "category": "memory"|"code"|"agent_run"} — save to Google Drive /AI_OS_Memory (Ask-Before-Save guarded).
 
                 Output format when invoking a tool:
                 {"thought": "concise reasoning", "done": false, "tool": "<tool_name>", "arguments": { ... }}
 
                 Output format when task is complete:
-                {"thought": "concise reasoning", "done": true, "summary": "concise summary in user's language (Bangla or English)"}
+                {"thought": "concise reasoning", "done": true, "summary": "concise summary in user's language (Bangla or English). You may include ```mermaid ... ``` diagrams when helpful."}
 
                 Rules:
                 - You have at most $MAX_AUTONOMOUS_STEPS steps total (currently on step $stepIndex). Be decisive and efficient.
-                - When building an HTML/web app (calculator, dashboard, game, portfolio, tool, etc.), write a complete, responsive, dark-modern, single-file HTML/CSS/JS app (e.g., "index.html" or descriptive "<name>.html") with working interactive JavaScript via workspace_write_file, then set done=true immediately.
+                - When building an HTML/web app or Mini-App, write a complete, responsive, dark-modern, single-file HTML/CSS/JS app via workspace_write_file, then set done=true.
                 - Never use "../" or absolute paths in workspace tools; always use clean relative paths.
-                - Never call android_perform_action without checking screen first (unless launching an app or pressing back/home).
+                - Never call android_perform_action or adb_shell destructively without inspecting screen first if UI coordinates are needed.
             """.trimIndent()
 
             val userContent = buildString {
                 append("USER GOAL:\n").append(userGoal).append("\n\n")
+                append("WIRELESS ADB STATUS: ").append(adbStatusLine).append("\n")
                 append("CURRENT WORKSPACE FILES:\n").append(workspaceListing).append("\n\n")
+                if (driveBrainContext.isNotBlank()) {
+                    append("AUTO-LOADED GOOGLE DRIVE BRAIN MEMORY (/AI_OS_Memory):\n")
+                    append(driveBrainContext).append("\n\n")
+                }
                 if (history.isNotEmpty()) {
                     append("PREVIOUS STEPS & OBSERVATIONS:\n")
                     history.takeLast(6).forEach { append("- ").append(it).append('\n') }
@@ -850,6 +1423,29 @@ class AntigravityHubService : Service() {
                 }
                 append("Decide step $stepIndex/$MAX_AUTONOMOUS_STEPS now. Return ONLY a single JSON object.")
             }
+
+            // Route Claude, OpenAI, or OpenRouter models through AntigravityProviderRouter
+            if (provider != AntigravityAiProvider.GEMINI) {
+                var extErr = ""
+                val extResult = AntigravityProviderRouter.callExternalProviderStep(
+                    context = context,
+                    provider = provider,
+                    modelId = selectedModel,
+                    systemPrompt = systemPrompt,
+                    userPrompt = userContent,
+                    onError = { extErr = it }
+                )
+                if (extResult != null) return@withContext extResult
+                if (extErr.isNotBlank()) appendLog("[ERR] ${provider.displayName} planner failed: $extErr")
+                return@withContext null
+            }
+
+            // Gemini routing (supports Google OAuth Bearer + API Key fallback)
+            val preferred = AntigravityProviderRouter.stripProviderPrefix(selectedModel)
+            val preferredList = if (preferred.isNotBlank() && !preferred.equals("auto", ignoreCase = true)) {
+                listOf(if (preferred.startsWith("models/")) preferred else "models/$preferred")
+            } else emptyList()
+            val models = (preferredList + GeminiModelResolver.cached?.brain.orEmpty().take(3) + FALLBACK_PLANNER_MODELS).distinct()
 
             val bodyJson = JSONObject()
                 .put(
@@ -874,43 +1470,71 @@ class AntigravityHubService : Service() {
                 .toString()
 
             var lastError = ""
+            val authAttempts: List<Pair<Boolean, String>> = buildList {
+                if (oauthBearer.isNotBlank()) add(true to oauthBearer)
+                if (apiKey.isNotBlank()) add(false to apiKey)
+            }
             for (model in models.take(4)) {
                 val normalizedModel = if (model.startsWith("models/")) model else "models/$model"
-                val result = runCatching {
-                    val conn = (URL("https://generativelanguage.googleapis.com/v1beta/$normalizedModel:generateContent?key=$apiKey")
-                        .openConnection() as HttpURLConnection).apply {
-                        requestMethod = "POST"
-                        doOutput = true
-                        connectTimeout = 8000
-                        readTimeout = 45000
-                        setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                    }
-                    try {
-                        conn.outputStream.use { it.write(bodyJson.toByteArray(StandardCharsets.UTF_8)) }
-                        val code = conn.responseCode
-                        if (code != 200) {
-                            lastError = "$normalizedModel HTTP $code"
-                            return@runCatching null
+                val promptChars = systemPrompt.length + userContent.length
+                for ((useOAuth, credential) in authAttempts) {
+                    AntigravityQuotaTracker.recordCallStart(AntigravityAiProvider.GEMINI, normalizedModel)
+                    val callStart = System.currentTimeMillis()
+                    val result = runCatching {
+                        val endpoint = if (useOAuth) {
+                            "https://generativelanguage.googleapis.com/v1beta/$normalizedModel:generateContent"
+                        } else {
+                            "https://generativelanguage.googleapis.com/v1beta/$normalizedModel:generateContent?key=$credential"
                         }
-                        val resp = JSONObject(conn.inputStream.bufferedReader().readText())
-                        val parts = resp.optJSONArray("candidates")
-                            ?.optJSONObject(0)
-                            ?.optJSONObject("content")
-                            ?.optJSONArray("parts") ?: return@runCatching null
-                        val sb = StringBuilder()
-                        for (i in 0 until parts.length()) {
-                            sb.append(parts.optJSONObject(i)?.optString("text").orEmpty())
+                        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                            requestMethod = "POST"
+                            doOutput = true
+                            connectTimeout = 8000
+                            readTimeout = 45000
+                            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                            if (useOAuth) {
+                                setRequestProperty("Authorization", "Bearer $credential")
+                            }
                         }
-                        sb.toString().trim().ifBlank { null }
-                    } finally {
-                        conn.disconnect()
-                    }
-                }.onFailure { err ->
-                    lastError = err.message ?: err.javaClass.simpleName
-                }.getOrNull()
+                        try {
+                            conn.outputStream.use { it.write(bodyJson.toByteArray(StandardCharsets.UTF_8)) }
+                            val code = conn.responseCode
+                            val elapsed = System.currentTimeMillis() - callStart
+                            if (code != 200) {
+                                AntigravityQuotaTracker.recordCallResult(
+                                    context, AntigravityAiProvider.GEMINI, normalizedModel, code, elapsed, promptChars, 0
+                                )
+                                lastError = "$normalizedModel HTTP $code (${if (useOAuth) "OAuth" else "APIKey"})"
+                                return@runCatching null
+                            }
+                            val resp = JSONObject(conn.inputStream.bufferedReader().readText())
+                            val parts = resp.optJSONArray("candidates")
+                                ?.optJSONObject(0)
+                                ?.optJSONObject("content")
+                                ?.optJSONArray("parts") ?: return@runCatching null
+                            val sb = StringBuilder()
+                            for (i in 0 until parts.length()) {
+                                sb.append(parts.optJSONObject(i)?.optString("text").orEmpty())
+                            }
+                            val text = sb.toString().trim()
+                            AntigravityQuotaTracker.recordCallResult(
+                                context, AntigravityAiProvider.GEMINI, normalizedModel, 200, elapsed, promptChars, text.length
+                            )
+                            text.ifBlank { null }
+                        } finally {
+                            conn.disconnect()
+                        }
+                    }.onFailure { err ->
+                        val elapsed = System.currentTimeMillis() - callStart
+                        AntigravityQuotaTracker.recordCallResult(
+                            context, AntigravityAiProvider.GEMINI, normalizedModel, 0, elapsed, promptChars, 0
+                        )
+                        lastError = err.message ?: err.javaClass.simpleName
+                    }.getOrNull()
 
-                if (!result.isNullOrBlank()) {
-                    return@withContext result
+                    if (!result.isNullOrBlank()) {
+                        return@withContext normalizedModel to result
+                    }
                 }
             }
 
@@ -961,11 +1585,12 @@ class AntigravityHubService : Service() {
             }
         }
 
-        private suspend fun dispatchToExternalHub(prompt: String) {
+        private suspend fun dispatchToExternalHub(prompt: String): String {
             val healthy = checkHubHealth()
             if (!healthy) {
-                appendLog("[ERR] External agy --hub not reachable on http://$HUB_HOST:$HUB_PORT — start `agy --hub --port 1235` in Termux or via ADB reverse.")
-                return
+                val msg = "External agy --hub not reachable on http://$HUB_HOST:$HUB_PORT — start `agy --hub --port 1235` in Termux or via ADB reverse."
+                appendLog("[ERR] $msg")
+                return msg
             }
             appendLog("[EXT-HUB] Sending task to external http://$HUB_HOST:$HUB_PORT/task ...")
             val body = JSONObject().put("prompt", prompt).toString()
@@ -980,10 +1605,13 @@ class AntigravityHubService : Service() {
                         .put("params", JSONObject().put("prompt", prompt))
                         .toString()
                 )
-            if (response != null) {
+            return if (response != null) {
                 appendLog("[EXT-HUB] ${response.take(1200)}")
+                response.take(2400)
             } else {
-                appendLog("[ERR] External Hub on 127.0.0.1:$HUB_PORT did not accept /task, /api/task, or JSON-RPC.")
+                val msg = "External Hub on 127.0.0.1:$HUB_PORT did not accept /task, /api/task, or JSON-RPC."
+                appendLog("[ERR] $msg")
+                msg
             }
         }
 
@@ -1086,7 +1714,9 @@ class AntigravityHubService : Service() {
                 val parts = lines[0].split(" ")
                 if (parts.size < 2) return
                 val method = parts[0].trim()
-                val rawPath = parts[1].substringBefore("?").trim()
+                val fullPath = parts[1].trim()
+                val rawPath = fullPath.substringBefore("?").trim()
+                val queryString = fullPath.substringAfter("?", "")
                 val headers = HashMap<String, String>()
                 for (i in 1 until lines.size) {
                     val colon = lines[i].indexOf(':')
@@ -1098,15 +1728,44 @@ class AntigravityHubService : Service() {
 
                 val isPreviewRoute = method.equals("GET", ignoreCase = true) &&
                     (rawPath == "/preview" || rawPath.startsWith("/preview/"))
+                val isOAuthCallbackRoute = method.equals("GET", ignoreCase = true) &&
+                    rawPath == "/oauth/callback"
 
                 // CSRF protection: reject cross-origin requests everywhere; allow only same-origin
-                // 127.0.0.1:1235 fetch calls on GET /preview/.
+                // 127.0.0.1:1235 fetch calls on GET /preview/. Top-level GET OAuth redirects carry no Origin.
                 val origin = headers["origin"]
                 if (origin != null) {
                     if (!isPreviewRoute || !origin.equals(HUB_ORIGIN, ignoreCase = true)) {
                         writeHubJson(socket, 403, "Forbidden", JSONObject().put("error", "Origin header rejected"))
                         return
                     }
+                }
+
+                if (isOAuthCallbackRoute) {
+                    val (ok, msg) = AntigravityAuthManager.handleLoopbackOAuthCallback(context, queryString)
+                    val safeMsg = escapeHtmlForCallback(msg)
+                    val statusColor = if (ok) "#10B981" else "#F43F5E"
+                    val heading = if (ok) "Antigravity Sign-In Connected" else "Sign-In Not Completed"
+                    val html = """
+                        <!doctype html>
+                        <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+                        <title>Archer Antigravity Auth</title>
+                        <style>
+                        body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#050A08;color:#E6FFF3;font-family:monospace;padding:24px;box-sizing:border-box}
+                        .card{max-width:440px;width:100%;background:#0B1611;border:1px solid $statusColor;border-radius:16px;padding:24px;text-align:center}
+                        h1{margin:0 0 10px;font-size:18px;color:$statusColor}
+                        p{margin:0;font-size:13px;line-height:1.5;color:#B8D8C8}
+                        </style></head><body><div class="card"><h1>$heading</h1><p>$safeMsg</p></div></body></html>
+                    """.trimIndent()
+                    writeHubBytes(
+                        socket = socket,
+                        code = if (ok) 200 else 400,
+                        reason = if (ok) "OK" else "Bad Request",
+                        contentType = "text/html; charset=UTF-8",
+                        payload = html.toByteArray(StandardCharsets.UTF_8)
+                    )
+                    appendLog(if (ok) "[AUTH] ✓ Google OAuth2 PKCE callback accepted on 127.0.0.1:1235" else "[AUTH] ✗ OAuth2 callback rejected")
+                    return
                 }
 
                 if (isPreviewRoute) {
@@ -1233,6 +1892,15 @@ class AntigravityHubService : Service() {
                 "ico" -> "image/x-icon"
                 else -> "text/plain; charset=UTF-8"
             }
+        }
+
+        private fun escapeHtmlForCallback(raw: String): String {
+            return raw
+                .replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+                .replace("\"", "&quot;")
+                .replace("'", "&#39;")
         }
 
         private fun writeHubJson(socket: Socket, code: Int, reason: String, body: JSONObject) {

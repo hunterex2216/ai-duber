@@ -40,9 +40,17 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
@@ -95,17 +103,29 @@ fun JarvisCircuitAndGlobeStage(
     onToggleTts: () -> Unit,
     modifier: Modifier = Modifier,
     rmsLevel: Float = 0f,
-    onOpenApiKeyClick: (() -> Unit)? = null
+    onOpenApiKeyClick: (() -> Unit)? = null,
+    animationsPaused: Boolean = false
 ) {
     val isActiveVoice = isSpeaking || isListening || isThinking || rmsLevel > 0.08f
-    val infiniteTransition = rememberInfiniteTransition(label = "archer_globe_transition")
     val context = androidx.compose.ui.platform.LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isLifecycleResumed by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, _ ->
+            isLifecycleResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val runAnimations = isLifecycleResumed && !animationsPaused
 
     // High-density 3D Fibonacci Sphere points
     val fibonacciPoints = remember(context) {
         val am = context.getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
         val isLowRam = am?.isLowRamDevice == true || Runtime.getRuntime().maxMemory() <= 192L * 1024L * 1024L
-        val count = if (isLowRam) 200 else 300
+        val count = if (isLowRam) 180 else 240
         val goldenAngle = (PI * (3.0 - sqrt(5.0))).toFloat()
         List(count) { i ->
             val y = 1f - (i.toFloat() / (count - 1).toFloat()) * 2f
@@ -123,87 +143,107 @@ fun JarvisCircuitAndGlobeStage(
         }
     }
 
-    val rotationAngle by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2f * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(
-                durationMillis = if (isActiveVoice) 5200 else 10800,
-                easing = LinearEasing
+    val staticZero = remember { mutableFloatStateOf(0f) }
+    val staticPulse = remember { mutableFloatStateOf(0.98f) }
+
+    val rotationAngleState: State<Float>
+    val harmonicWavePhaseState: State<Float>
+    val secondaryOrbitAngleState: State<Float>
+    val tertiaryRingAngleState: State<Float>
+    val wavePulseState: State<Float>
+    val sonicWaveProgressState: State<Float>
+    val circuitPulseState: State<Float>
+
+    if (runAnimations) {
+        val infiniteTransition = rememberInfiniteTransition(label = "archer_globe_transition")
+        rotationAngleState = infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2f * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(
+                    durationMillis = if (isActiveVoice) 5200 else 10800,
+                    easing = LinearEasing
+                ),
+                repeatMode = RepeatMode.Restart
             ),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "globe_rotation"
-    )
-
-    val harmonicWavePhase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2f * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(
-                durationMillis = if (isActiveVoice) 980 else 2500,
-                easing = LinearEasing
+            label = "globe_rotation"
+        )
+        harmonicWavePhaseState = infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2f * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(
+                    durationMillis = if (isActiveVoice) 980 else 2500,
+                    easing = LinearEasing
+                ),
+                repeatMode = RepeatMode.Restart
             ),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "harmonic_wave_phase"
-    )
-
-    val secondaryOrbitAngle by infiniteTransition.animateFloat(
-        initialValue = 360f,
-        targetValue = 0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 8200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "secondary_orbit"
-    )
-
-    val tertiaryRingAngle by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 12400, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "tertiary_ring_orbit"
-    )
-
-    val wavePulse by infiniteTransition.animateFloat(
-        initialValue = 0.91f,
-        targetValue = if (isActiveVoice) 1.18f else 1.03f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(
-                durationMillis = if (isActiveVoice) 340 else 1550,
-                easing = FastOutSlowInEasing
+            label = "harmonic_wave_phase"
+        )
+        secondaryOrbitAngleState = infiniteTransition.animateFloat(
+            initialValue = 360f,
+            targetValue = 0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 8200, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
             ),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "globe_pulse"
-    )
-
-    val sonicWaveProgress by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(
-                durationMillis = if (isActiveVoice) 1050 else 2400,
-                easing = LinearEasing
+            label = "secondary_orbit"
+        )
+        tertiaryRingAngleState = infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 12400, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
             ),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "sonic_wave_progress"
-    )
+            label = "tertiary_ring_orbit"
+        )
+        wavePulseState = infiniteTransition.animateFloat(
+            initialValue = 0.91f,
+            targetValue = if (isActiveVoice) 1.18f else 1.03f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(
+                    durationMillis = if (isActiveVoice) 340 else 1550,
+                    easing = FastOutSlowInEasing
+                ),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "globe_pulse"
+        )
+        sonicWaveProgressState = infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(
+                    durationMillis = if (isActiveVoice) 1050 else 2400,
+                    easing = LinearEasing
+                ),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "sonic_wave_progress"
+        )
+        circuitPulseState = infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1600, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "circuit_pulse"
+        )
+    } else {
+        rotationAngleState = staticZero
+        harmonicWavePhaseState = staticZero
+        secondaryOrbitAngleState = staticZero
+        tertiaryRingAngleState = staticZero
+        wavePulseState = staticPulse
+        sonicWaveProgressState = staticZero
+        circuitPulseState = staticZero
+    }
 
-    val circuitPulse by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1600, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "circuit_pulse"
-    )
+    val tracePath = remember { Path() }
+    val wavePath = remember { Path() }
+    val wirePath = remember { Path() }
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -216,6 +256,7 @@ fun JarvisCircuitAndGlobeStage(
         ) {
             // Original Glowing Circuit Traces from 4 Left Pill Buttons into the 3D Holographic Globe
             Canvas(modifier = Modifier.fillMaxSize()) {
+                val circuitPulse = circuitPulseState.value
                 val pillRightEdgeX = 128.dp.toPx()
                 val globeLeftEntryX = size.width * 0.49f
                 val midTurnXOuter = pillRightEdgeX + (globeLeftEntryX - pillRightEdgeX) * 0.42f
@@ -239,12 +280,12 @@ fun JarvisCircuitAndGlobeStage(
                     val bendX2 = bendX1 + 14.dp.toPx()
                     val color = traceColors[i]
 
-                    val path = Path().apply {
-                        moveTo(pillRightEdgeX, yStart)
-                        lineTo(bendX1, yStart)
-                        lineTo(bendX2, yEnd)
-                        lineTo(globeLeftEntryX, yEnd)
-                    }
+                    tracePath.reset()
+                    tracePath.moveTo(pillRightEdgeX, yStart)
+                    tracePath.lineTo(bendX1, yStart)
+                    tracePath.lineTo(bendX2, yEnd)
+                    tracePath.lineTo(globeLeftEntryX, yEnd)
+                    val path = tracePath
 
                     // Wide outer neon bloom
                     drawPath(
@@ -363,6 +404,13 @@ fun JarvisCircuitAndGlobeStage(
                         .testTag("jarvis_particle_globe")
                 ) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
+                        val rotationAngle = rotationAngleState.value
+                        val harmonicWavePhase = harmonicWavePhaseState.value
+                        val secondaryOrbitAngle = secondaryOrbitAngleState.value
+                        val tertiaryRingAngle = tertiaryRingAngleState.value
+                        val wavePulse = wavePulseState.value
+                        val sonicWaveProgress = sonicWaveProgressState.value
+
                         val center = Offset(size.width * 0.52f, size.height * 0.49f)
                         val baseRadius = size.minDimension * 0.44f
                         val rmsBoost = 1f + rmsLevel * 0.28f
@@ -399,7 +447,7 @@ fun JarvisCircuitAndGlobeStage(
                                 )
                             }
 
-                            val wavePath = Path()
+                            wavePath.reset()
                             val waveSteps = 72
                             val dynamicWaveAmp = (7.5f + rmsLevel * 18.5f + (if (isSpeaking) 5.5f else 2.5f)).dp.toPx()
                             for (s in 0..waveSteps) {
@@ -563,8 +611,8 @@ fun JarvisCircuitAndGlobeStage(
                         val latitudes = listOf(-0.62f, -0.30f, 0f, 0.30f, 0.62f)
                         latitudes.forEachIndexed { latIdx, latY ->
                             val latRadius = sqrt((1f - latY * latY).coerceAtLeast(0f))
-                            val latPath = Path()
-                            val segments = 36
+                            wirePath.reset()
+                            val segments = 32
                             for (s in 0..segments) {
                                 val lon = (2.0 * PI * s / segments).toFloat() + rotationAngle * 0.5f
                                 val x = cos(lon) * latRadius
@@ -574,10 +622,10 @@ fun JarvisCircuitAndGlobeStage(
                                 val perspective = 2.6f / (2.6f - z3d * 0.55f)
                                 val px = center.x + x * sphereRadius * 0.94f * perspective
                                 val py = center.y + y3d * sphereRadius * 0.94f * perspective
-                                if (s == 0) latPath.moveTo(px, py) else latPath.lineTo(px, py)
+                                if (s == 0) wirePath.moveTo(px, py) else wirePath.lineTo(px, py)
                             }
                             drawPath(
-                                path = latPath,
+                                path = wirePath,
                                 color = if (latIdx == 2) MatrixGreen.copy(alpha = 0.40f) else CyberCyan.copy(alpha = 0.22f),
                                 style = Stroke(width = if (latIdx == 2) 1.3.dp.toPx() else 0.85.dp.toPx())
                             )
@@ -585,8 +633,8 @@ fun JarvisCircuitAndGlobeStage(
 
                         for (m in 0 until 4) {
                             val baseLon = (m * PI / 4.0).toFloat() + rotationAngle
-                            val merPath = Path()
-                            val segments = 36
+                            wirePath.reset()
+                            val segments = 32
                             for (s in 0..segments) {
                                 val angle = (2.0 * PI * s / segments).toFloat()
                                 val rawX = cos(angle) * cos(baseLon)
@@ -597,10 +645,10 @@ fun JarvisCircuitAndGlobeStage(
                                 val perspective = 2.6f / (2.6f - z3d * 0.55f)
                                 val px = center.x + rawX * sphereRadius * 0.94f * perspective
                                 val py = center.y + y3d * sphereRadius * 0.94f * perspective
-                                if (s == 0) merPath.moveTo(px, py) else merPath.lineTo(px, py)
+                                if (s == 0) wirePath.moveTo(px, py) else wirePath.lineTo(px, py)
                             }
                             drawPath(
-                                path = merPath,
+                                path = wirePath,
                                 color = if (m % 2 == 0) CyberCyan.copy(alpha = 0.25f) else MatrixGreen.copy(alpha = 0.25f),
                                 style = Stroke(width = 0.95.dp.toPx())
                             )
@@ -756,14 +804,7 @@ fun JarvisCircuitAndGlobeStage(
                                     val maxDist = sphereRadius * 0.39f
                                     if (dx * dx + dy * dy < maxDist * maxDist) {
                                         drawLine(
-                                            brush = Brush.linearGradient(
-                                                colors = listOf(
-                                                    prevSynapseColor.copy(alpha = 0.40f),
-                                                    particleColor.copy(alpha = 0.40f)
-                                                ),
-                                                start = prev,
-                                                end = currentOffset
-                                            ),
+                                            color = prevSynapseColor.copy(alpha = 0.38f),
                                             start = prev,
                                             end = currentOffset,
                                             strokeWidth = 1.0.dp.toPx(),

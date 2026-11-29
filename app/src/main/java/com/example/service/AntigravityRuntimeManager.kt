@@ -488,6 +488,34 @@ object AntigravityRuntimeManager {
     }
 
     /**
+     * Safely creates a subdirectory strictly inside `filesDir/linux_root/workspace`.
+     */
+    fun createWorkspaceDirectory(context: Context, relativePath: String): Boolean {
+        val target = resolveSafeWorkspaceFile(context, relativePath, allowRootDir = false) ?: return false
+        return if (target.exists()) target.isDirectory else target.mkdirs()
+    }
+
+    /**
+     * Safely deletes a file or directory strictly inside `filesDir/linux_root/workspace`.
+     */
+    fun deleteWorkspacePath(context: Context, relativePath: String): Boolean {
+        val target = resolveSafeWorkspaceFile(context, relativePath, allowRootDir = false) ?: return false
+        if (!target.exists()) return false
+        return target.deleteRecursively()
+    }
+
+    /**
+     * Safely renames or moves a file/directory strictly inside `filesDir/linux_root/workspace`.
+     */
+    fun renameWorkspacePath(context: Context, oldRelativePath: String, newRelativePath: String): Boolean {
+        val src = resolveSafeWorkspaceFile(context, oldRelativePath, allowRootDir = false) ?: return false
+        val dst = resolveSafeWorkspaceFile(context, newRelativePath, allowRootDir = false) ?: return false
+        if (!src.exists() || dst.exists()) return false
+        dst.parentFile?.mkdirs()
+        return src.renameTo(dst)
+    }
+
+    /**
      * Probes Archer AI's Step 1 local MCP server (`http://127.0.0.1:1236/health`).
      */
     fun probeLocalMcpHealth(): Boolean = runCatching {

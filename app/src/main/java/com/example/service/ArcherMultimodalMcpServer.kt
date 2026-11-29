@@ -564,6 +564,147 @@ object ArcherMultimodalMcpServer {
                 )
             }
         )
+        put(
+            JSONObject().apply {
+                put("name", "terminal_exec")
+                put("description", "Execute a POSIX shell command inside Archer AI's private Linux sandbox (filesDir/linux_root/workspace) and return stdout/stderr + exit code.")
+                put(
+                    "inputSchema",
+                    JSONObject().apply {
+                        put("type", "object")
+                        put(
+                            "properties",
+                            JSONObject().apply {
+                                put("command", JSONObject().put("type", "string").put("description", "Shell command to execute inside workspace."))
+                                put("timeout_ms", JSONObject().put("type", "integer").put("default", 12000).put("description", "Execution timeout in milliseconds (1500-20000)."))
+                            }
+                        )
+                        put("required", JSONArray().put("command"))
+                    }
+                )
+            }
+        )
+        put(
+            JSONObject().apply {
+                put("name", "browser_navigate")
+                put("description", "Navigate Archer AI's built-in sandboxed browser to a local dev server URL (http://127.0.0.1:<port>/...), workspace HTML file, or HTTPS URL.")
+                put(
+                    "inputSchema",
+                    JSONObject().apply {
+                        put("type", "object")
+                        put(
+                            "properties",
+                            JSONObject().put("url", JSONObject().put("type", "string").put("description", "Target URL or workspace HTML relative path (e.g. index.html)."))
+                        )
+                        put("required", JSONArray().put("url"))
+                    }
+                )
+            }
+        )
+        put(
+            JSONObject().apply {
+                put("name", "browser_inspect_dom")
+                put("description", "Inspect the live DOM of Archer AI's built-in browser: returns page title, URL, visible text, interactive elements with CSS selectors, and JS console errors.")
+                put(
+                    "inputSchema",
+                    JSONObject()
+                        .put("type", "object")
+                        .put("properties", JSONObject())
+                )
+            }
+        )
+        put(
+            JSONObject().apply {
+                put("name", "browser_interact")
+                put("description", "Interact with the live page in Archer AI's built-in browser: click an element, type text into an input, or evaluate JavaScript.")
+                put(
+                    "inputSchema",
+                    JSONObject().apply {
+                        put("type", "object")
+                        put(
+                            "properties",
+                            JSONObject().apply {
+                                put(
+                                    "action",
+                                    JSONObject()
+                                        .put("type", "string")
+                                        .put("enum", JSONArray().put("click").put("type").put("eval_js"))
+                                        .put("description", "Interaction action: click, type, or eval_js.")
+                                )
+                                put("selector", JSONObject().put("type", "string").put("description", "CSS selector for click or type."))
+                                put("text", JSONObject().put("type", "string").put("description", "Text to type for action=type."))
+                                put("script", JSONObject().put("type", "string").put("description", "JavaScript body returning a value for action=eval_js."))
+                            }
+                        )
+                        put("required", JSONArray().put("action"))
+                    }
+                )
+            }
+        )
+        put(
+            JSONObject().apply {
+                put("name", "adb_shell")
+                put("description", "Execute a real shell command over Archer AI's Wireless ADB TCP connection (127.0.0.1 or local LAN) and return stdout.")
+                put(
+                    "inputSchema",
+                    JSONObject().apply {
+                        put("type", "object")
+                        put(
+                            "properties",
+                            JSONObject().apply {
+                                put("command", JSONObject().put("type", "string").put("description", "ADB shell command to execute (e.g. dumpsys battery, pm list packages -3, input keyevent 4)."))
+                                put("timeout_ms", JSONObject().put("type", "integer").put("default", 12000).put("description", "Timeout in milliseconds (2000-25000)."))
+                            }
+                        )
+                        put("required", JSONArray().put("command"))
+                    }
+                )
+            }
+        )
+        put(
+            JSONObject().apply {
+                put("name", "drive_read_brain_memory")
+                put("description", "Read live Google Drive (/AI_OS_Memory) brain summary and search persistent cloud memories, past runs, and saved code.")
+                put(
+                    "inputSchema",
+                    JSONObject().apply {
+                        put("type", "object")
+                        put(
+                            "properties",
+                            JSONObject().put("query", JSONObject().put("type", "string").put("default", "RECENT").put("description", "Search keyword or 'RECENT' to read latest Drive Brain memory."))
+                        )
+                    }
+                )
+            }
+        )
+        put(
+            JSONObject().apply {
+                put("name", "drive_save_brain_memory")
+                put("description", "Save a permanent brain memory note, learned preference, or workspace snapshot into Google Drive (/AI_OS_Memory). Always gated by Ask-Before-Save.")
+                put(
+                    "inputSchema",
+                    JSONObject().apply {
+                        put("type", "object")
+                        put(
+                            "properties",
+                            JSONObject().apply {
+                                put("title", JSONObject().put("type", "string").put("description", "Short descriptive title or filename (e.g. project_notes.md or index.html)."))
+                                put("content", JSONObject().put("type", "string").put("description", "UTF-8 memory note or file content to persist in Google Drive /AI_OS_Memory."))
+                                put(
+                                    "category",
+                                    JSONObject()
+                                        .put("type", "string")
+                                        .put("enum", JSONArray().put("memory").put("code").put("agent_run"))
+                                        .put("default", "memory")
+                                        .put("description", "Drive subfolder target: memory, code, or agent_run.")
+                                )
+                            }
+                        )
+                        put("required", JSONArray().put("title").put("content"))
+                    }
+                )
+            }
+        )
     }
 
     private suspend fun executeToolCall(
@@ -703,6 +844,108 @@ object ArcherMultimodalMcpServer {
                 executeAndroidPerformAction(id, ctx, action, args)
             }
 
+            "terminal_exec" -> {
+                val ctx = appContextRef ?: return jsonRpcError(id, -32603, "MCP server context unavailable")
+                val command = args.optString("command", "").trim()
+                if (command.isBlank()) {
+                    return jsonRpcError(id, -32602, "Invalid params: 'command' is required")
+                }
+                val timeoutMs = args.optLong("timeout_ms", 12_000L).coerceIn(1500L, 20_000L)
+                val (exitCode, output) = AntigravityTerminalEngine.execForMcp(ctx, command, timeoutMs)
+                val payload = JSONObject()
+                    .put("ok", exitCode == 0)
+                    .put("exit_code", exitCode)
+                    .put("output", output)
+                mcpToolResult(id, text = payload.toString(), isError = exitCode != 0)
+            }
+
+            "browser_navigate" -> {
+                val url = args.optString("url", "").trim()
+                if (url.isBlank()) {
+                    return jsonRpcError(id, -32602, "Invalid params: 'url' is required")
+                }
+                val res = AntigravityBrowserBridge.navigate(url)
+                mcpToolResult(id, text = res.toString(), isError = !res.optBoolean("ok", false))
+            }
+
+            "browser_inspect_dom" -> {
+                val res = AntigravityBrowserBridge.inspectDom()
+                mcpToolResult(id, text = res.toString(), isError = !res.optBoolean("ok", false))
+            }
+
+            "browser_interact" -> {
+                val action = args.optString("action", "").trim()
+                if (action.isBlank()) {
+                    return jsonRpcError(id, -32602, "Invalid params: 'action' is required")
+                }
+                val res = AntigravityBrowserBridge.interact(
+                    action = action,
+                    selector = args.optString("selector", ""),
+                    text = args.optString("text", ""),
+                    script = args.optString("script", "")
+                )
+                mcpToolResult(id, text = res.toString(), isError = !res.optBoolean("ok", false))
+            }
+
+            "adb_shell" -> {
+                val command = args.optString("command", "").trim()
+                if (command.isBlank()) {
+                    return jsonRpcError(id, -32602, "Invalid params: 'command' is required")
+                }
+                val timeoutMs = args.optLong("timeout_ms", 12_000L).coerceIn(2000L, 25_000L)
+                val (ok, output) = AntigravityAdbBridge.execShell(command, timeoutMs)
+                val payload = JSONObject()
+                    .put("ok", ok)
+                    .put("transport", "wireless_adb")
+                    .put("output", output)
+                mcpToolResult(id, text = payload.toString(), isError = !ok)
+            }
+
+            "drive_read_brain_memory" -> {
+                val ctx = appContextRef ?: return jsonRpcError(id, -32603, "MCP server context unavailable")
+                val query = args.optString("query", "RECENT").trim().ifBlank { "RECENT" }
+                val summary = GoogleDriveMemorySyncService.buildLiveCloudBrainContextForPrompt()
+                val searchRes = runCatching {
+                    GoogleDriveMemorySyncService.searchGoogleDriveMemory(ctx, query, limit = 8)
+                }.getOrDefault("")
+                val payload = JSONObject()
+                    .put("ok", true)
+                    .put("drive_connected", GoogleDriveMemorySyncService.state.value.isConnected)
+                    .put("brain_summary", summary.take(2000))
+                    .put("search_results", searchRes.take(2000))
+                mcpToolResult(id, text = payload.toString(), isError = false)
+            }
+
+            "drive_save_brain_memory" -> {
+                val ctx = appContextRef ?: return jsonRpcError(id, -32603, "MCP server context unavailable")
+                val title = args.optString("title", "").trim()
+                val content = args.optString("content", "")
+                if (title.isBlank() || content.isBlank()) {
+                    return jsonRpcError(id, -32602, "Invalid params: 'title' and 'content' are required")
+                }
+                val category = args.optString("category", "memory").trim().lowercase(Locale.ROOT)
+                val subFolder = when (category) {
+                    "code" -> GoogleDriveMemorySyncService.SUBFOLDER_CODE
+                    "agent_run" -> GoogleDriveMemorySyncService.SUBFOLDER_AGENT_RUNS
+                    else -> GoogleDriveMemorySyncService.SUBFOLDER_MEMORIES
+                }
+                val fileName = if (title.contains('.')) title else "${title.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.md"
+                val ok = GoogleDriveMemorySyncService.backupGeneratedFileToDrive(
+                    context = ctx,
+                    fileName = fileName,
+                    mimeType = if (fileName.endsWith(".html", true)) "text/html" else "text/plain",
+                    contentBytes = content.toByteArray(StandardCharsets.UTF_8),
+                    summaryDescription = "Antigravity Brain ($category): $title",
+                    targetSubFolder = subFolder
+                )
+                val payload = JSONObject()
+                    .put("ok", ok)
+                    .put("file_name", fileName)
+                    .put("drive_folder", "/${GoogleDriveMemorySyncService.AI_OS_MEMORY_FOLDER_NAME}/$subFolder")
+                    .put("message", if (ok) "Saved to Google Drive /AI_OS_Memory/$subFolder/$fileName" else "Saved locally — will sync to Google Drive once connected.")
+                mcpToolResult(id, text = payload.toString(), isError = false)
+            }
+
             else -> jsonRpcError(id, -32602, "Unknown MCP tool: $toolName")
         }
     }
@@ -713,64 +956,22 @@ object ArcherMultimodalMcpServer {
         action: String,
         args: JSONObject
     ): JSONObject {
-        val resultJson = JSONObject().put("action", action)
-        return when (action) {
-            "tap" -> {
-                val x = args.optInt("x", -1)
-                val y = args.optInt("y", -1)
-                if (x < 0 || y < 0) {
-                    return jsonRpcError(id, -32602, "Invalid params: non-negative 'x' and 'y' are required for tap")
-                }
-                val svc = AccessibilityAutomationBus.serviceInstance
-                    ?: return mcpToolResult(id, resultJson.put("ok", false).put("error", "CubeAccessibilityService is not active").toString(), isError = true)
-                val ok = withContext(Dispatchers.Main) { svc.performAgentTap(x, y, "MCP Tap") }
-                mcpToolResult(id, resultJson.put("ok", ok).put("x", x).put("y", y).toString(), isError = !ok)
-            }
-
-            "swipe" -> {
-                val x = args.optInt("x", -1)
-                val y = args.optInt("y", -1)
-                val endX = args.optInt("end_x", -1)
-                val endY = args.optInt("end_y", -1)
-                if (x < 0 || y < 0 || endX < 0 || endY < 0) {
-                    return jsonRpcError(id, -32602, "Invalid params: 'x', 'y', 'end_x', 'end_y' are required for swipe")
-                }
-                val svc = AccessibilityAutomationBus.serviceInstance
-                    ?: return mcpToolResult(id, resultJson.put("ok", false).put("error", "CubeAccessibilityService is not active").toString(), isError = true)
-                val ok = withContext(Dispatchers.Main) { svc.performAgentSwipe(x, y, endX, endY) }
-                mcpToolResult(
-                    id,
-                    resultJson.put("ok", ok).put("x", x).put("y", y).put("end_x", endX).put("end_y", endY).toString(),
-                    isError = !ok
-                )
-            }
-
-            "back", "home" -> {
-                val svc = AccessibilityAutomationBus.serviceInstance
-                    ?: return mcpToolResult(id, resultJson.put("ok", false).put("error", "CubeAccessibilityService is not active").toString(), isError = true)
-                val ok = withContext(Dispatchers.Main) { svc.performAgentGlobalAction(action.uppercase(Locale.ROOT)) }
-                mcpToolResult(id, resultJson.put("ok", ok).toString(), isError = !ok)
-            }
-
-            "launch_app" -> {
-                val pkg = args.optString("package_name", "").trim()
-                if (pkg.isBlank() || !Regex("^[a-zA-Z0-9._-]+$").matches(pkg)) {
-                    return jsonRpcError(id, -32602, "Invalid params: valid 'package_name' is required for launch_app")
-                }
-                val launchIntent = ctx.packageManager.getLaunchIntentForPackage(pkg)
-                if (launchIntent == null) {
-                    return mcpToolResult(id, resultJson.put("ok", false).put("error", "App not installed or not launchable: $pkg").toString(), isError = true)
-                }
-                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                val ok = runCatching {
-                    ctx.startActivity(launchIntent)
-                    true
-                }.getOrDefault(false)
-                mcpToolResult(id, resultJson.put("ok", ok).put("package_name", pkg).toString(), isError = !ok)
-            }
-
-            else -> jsonRpcError(id, -32602, "Unsupported android_perform_action: '$action'")
-        }
+        val (ok, transport, detail) = AntigravityAdbBridge.performUnifiedDeviceAction(
+            context = ctx,
+            action = action,
+            x = args.optInt("x", -1),
+            y = args.optInt("y", -1),
+            endX = args.optInt("end_x", -1),
+            endY = args.optInt("end_y", -1),
+            text = args.optString("text", ""),
+            packageName = args.optString("package_name", "")
+        )
+        val resultJson = JSONObject()
+            .put("ok", ok)
+            .put("action", action)
+            .put("transport", transport)
+            .put("detail", detail)
+        return mcpToolResult(id, text = resultJson.toString(), isError = !ok)
     }
 
     private fun mcpToolResult(id: Any, text: String, isError: Boolean): JSONObject {

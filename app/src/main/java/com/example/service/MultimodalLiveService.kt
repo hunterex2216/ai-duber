@@ -729,6 +729,36 @@ class MultimodalLiveService(
         .put(powerOffSelfDecl())
         .put(understandAppOrWebsiteDecl())
         .put(selfHealOrUpdateDecl())
+        .put(delegateToAntigravityBrainDecl())
+
+    private fun delegateToAntigravityBrainDecl(): JSONObject = JSONObject().apply {
+        put("name", "delegate_to_antigravity_brain")
+        put(
+            "description",
+            "HYBRID MAIN BRAIN DELEGATION (Archer Antigravity Agent): Keep fast casual chat directly in live audio, " +
+                "and delegate ANY coding, building web/HTML/Mini-Apps, editing workspace files, running shell or Wireless ADB commands, " +
+                "automating the built-in browser DOM, or reading/saving Google Drive (/AI_OS_Memory) brain knowledge to this unified Main Brain tool. " +
+                "Returns the completed execution summary so you can speak the final answer naturally in Bangla or English."
+        )
+        put(
+            "parameters",
+            JSONObject().apply {
+                put("type", "OBJECT")
+                put(
+                    "properties",
+                    JSONObject().apply {
+                        put(
+                            "goal",
+                            JSONObject()
+                                .put("type", "STRING")
+                                .put("description", "Clear, complete description of the user's task for the Antigravity Main Brain to execute.")
+                        )
+                    }
+                )
+                put("required", JSONArray().put("goal"))
+            }
+        )
+    }
 
     fun currentApiKey(): String =
         Regex("key=([^&]+)").find(_state.value.exportConfig.fullWebsocketUrlWithKey)?.groupValues?.get(1).orEmpty()
@@ -757,6 +787,13 @@ class MultimodalLiveService(
         }
         append("\n\n")
         append(VoiceBiometricsEngine.buildPromptContextForGeminiLive())
+        append("\n\n")
+        append(
+            "HYBRID UNIFIED ARCHITECTURE (MULTIMODAL LIVE + ANTIGRAVITY MAIN BRAIN):\n" +
+                "- You are Archer AI's real-time Voice & Vision layer. Answer quick casual questions directly in natural audio.\n" +
+                "- Your unified Main Brain is the Antigravity (AntiGem) Agent with 15 real MCP tools (Code Workspace, Shell, Wireless ADB + Accessibility, Browser Automation, and Google Drive /AI_OS_Memory Brain Storage).\n" +
+                "- Whenever the user asks to write/edit code, build a web or mini app, run ADB or shell commands, inspect/control browser DOM, or save/load Antigravity project memory in Google Drive, call `delegate_to_antigravity_brain(goal)` and speak its result clearly."
+        )
         append("\n\n")
         append(GoogleDriveMemorySyncService.buildLiveCloudBrainContextForPrompt())
         append("\n\n")
@@ -1775,6 +1812,7 @@ class MultimodalLiveService(
                 val toolName = c.optString("name")
                 val tag = "[[ACTION:${args.optString("action").uppercase()}|${args.optString("target")}|${args.optString("extra")}]]"
                 val timeoutMs = when {
+                    toolName == "delegate_to_antigravity_brain" -> 115_000L
                     toolName == "autonomous_agent" -> 95_000L
                     toolName == "autonomous_screen_agent" || toolName == "prepare_and_highlight" -> 75_000L
                     toolName == "phone_action" && (
@@ -1786,8 +1824,18 @@ class MultimodalLiveService(
                 }
                 val result = try {
                     withTimeout(timeoutMs) {
-                        if (toolName == "phone_action") toolCallHandler?.invoke(tag) ?: "no handler"
-                        else namedToolHandler?.invoke(toolName, args) ?: "no handler"
+                        when (toolName) {
+                            "delegate_to_antigravity_brain" -> {
+                                val goal = args.optString("goal", "").trim()
+                                AntigravityHubService.executeDelegatedVoiceTask(
+                                    context = context,
+                                    goal = goal,
+                                    geminiApiKey = currentApiKey()
+                                )
+                            }
+                            "phone_action" -> toolCallHandler?.invoke(tag) ?: "no handler"
+                            else -> namedToolHandler?.invoke(toolName, args) ?: "no handler"
+                        }
                     }
                 } catch (e: CancellationException) {
                     throw e

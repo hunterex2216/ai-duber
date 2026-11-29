@@ -256,6 +256,47 @@ fun OmniAgentApp(
         }
     }
 
+    val antigravityAuthIntentSenderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        com.example.service.AntigravityAuthManager.handleAuthorizationIntentResult(
+            context = context,
+            data = result.data
+        )
+    }
+
+    val pendingAntigravityIntentSender by com.example.service.AntigravityAuthManager.pendingIntentSender.collectAsStateWithLifecycle()
+    LaunchedEffect(pendingAntigravityIntentSender) {
+        val senderReq = pendingAntigravityIntentSender ?: return@LaunchedEffect
+        com.example.service.AntigravityAuthManager.consumePendingIntentSender()
+        try {
+            antigravityAuthIntentSenderLauncher.launch(senderReq)
+        } catch (_: Exception) {
+        }
+    }
+
+    val pendingAntigravityBrowserUrl by com.example.service.AntigravityAuthManager.pendingBrowserAuthUrl.collectAsStateWithLifecycle()
+    LaunchedEffect(pendingAntigravityBrowserUrl) {
+        val authUrl = pendingAntigravityBrowserUrl ?: return@LaunchedEffect
+        com.example.service.AntigravityAuthManager.consumePendingBrowserAuthUrl()
+        val parsedUri = Uri.parse(authUrl)
+        runCatching {
+            val chromeIntent = Intent(Intent.ACTION_VIEW, parsedUri).apply {
+                setPackage("com.android.chrome")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (chromeIntent.resolveActivity(context.packageManager) != null) {
+                context.startActivity(chromeIntent)
+            } else {
+                val browserIntent = Intent(Intent.ACTION_VIEW, parsedUri).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(browserIntent)
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         ScreenCaptureSessionBus.permissionRequestEvents.collect {
             try {

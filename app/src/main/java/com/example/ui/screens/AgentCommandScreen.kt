@@ -449,6 +449,9 @@ fun AgentCommandScreen(
                     onTapTranscript = { onOpenModal(JarvisNodeModal.CHAT_AND_MESSAGES) }
                 )
 
+                var showAgentTerminalModal by remember { mutableStateOf(false) }
+                var showAntigravityWorkspaceSheet by remember { mutableStateOf(false) }
+
                 // 4. CLASSIC CENTER STAGE (Middle of Screen): 4 Left Pill Nodes (MEMORY, CHAT, SOUL, SETTINGS) + Circuit Traces + 3D Particle Globe + KEY/STOP/Speaker
                 JarvisCircuitAndGlobeStage(
                     isSpeaking = multimodalLiveState.isAgentSpeakingLive || voiceState.isSpeaking,
@@ -468,7 +471,10 @@ fun AgentCommandScreen(
                         }
                     },
                     onToggleTts = onToggleTts,
-                    onOpenApiKeyClick = { showQuickGeminiKeyDialog = true }
+                    onOpenApiKeyClick = { showQuickGeminiKeyDialog = true },
+                    animationsPaused = showAntigravityWorkspaceSheet ||
+                        showAgentTerminalModal ||
+                        activeModal != JarvisNodeModal.NONE
                 )
 
                 // 5. Compact Live Control Strip below the Center Globe (Connect / Mic / Screen / Hub)
@@ -487,7 +493,6 @@ fun AgentCommandScreen(
 
                 // 7. Boss-Gated Autonomous Agent Brain v5.0 & Built-in Agent Terminal Bar
                 val autonomousBrainState by com.example.service.AutonomousAgentBrain.state.collectAsState()
-                var showAgentTerminalModal by remember { mutableStateOf(false) }
                 val uiScope = androidx.compose.runtime.rememberCoroutineScope()
 
                 androidx.compose.runtime.LaunchedEffect(autonomousBrainState.isTerminalOverlayRequested) {
@@ -521,7 +526,6 @@ fun AgentCommandScreen(
                 // 7b. Compact Antigravity Multimodal MCP Bridge Status Badge (127.0.0.1:1236) + Antigravity Engine Pill
                 val mcpServerState by com.example.service.ArcherMultimodalMcpServer.state.collectAsState()
                 val isAgyHubRunning by com.example.service.AntigravityHubService.isHubRunning.collectAsState()
-                var showAntigravityWorkspaceSheet by remember { mutableStateOf(false) }
                 var mcpCopyToast by remember { mutableStateOf("") }
                 androidx.compose.runtime.LaunchedEffect(mcpCopyToast) {
                     if (mcpCopyToast.isNotBlank()) {
@@ -661,6 +665,9 @@ fun AgentCommandScreen(
                 if (showAntigravityWorkspaceSheet) {
                     AntigravityWorkspaceSheet(
                         geminiApiKey = geminiApiKey,
+                        isLiveVoiceActive = multimodalLiveState.isLiveActive,
+                        isVoiceSpeaking = multimodalLiveState.isAgentSpeakingLive,
+                        onToggleLiveVoice = requestOrToggleMultimodalLive,
                         onDismiss = { showAntigravityWorkspaceSheet = false }
                     )
                 }

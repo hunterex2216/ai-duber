@@ -697,7 +697,7 @@ fun InAppFloatingCharacterBubble(
         }
     }
 
-    val rotationAngle by infiniteTransition.animateFloat(
+    val rotationAngleState = infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = (2f * PI).toFloat(),
         animationSpec = infiniteRepeatable(
@@ -710,7 +710,7 @@ fun InAppFloatingCharacterBubble(
         label = "floating_globe_rotation"
     )
 
-    val harmonicWavePhase by infiniteTransition.animateFloat(
+    val harmonicWavePhaseState = infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = (2f * PI).toFloat(),
         animationSpec = infiniteRepeatable(
@@ -723,7 +723,7 @@ fun InAppFloatingCharacterBubble(
         label = "floating_globe_wave_phase"
     )
 
-    val hudOrbitDeg by infiniteTransition.animateFloat(
+    val hudOrbitDegState = infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = 360f,
         animationSpec = infiniteRepeatable(
@@ -733,7 +733,7 @@ fun InAppFloatingCharacterBubble(
         label = "floating_globe_hud_orbit"
     )
 
-    val counterOrbitDeg by infiniteTransition.animateFloat(
+    val counterOrbitDegState = infiniteTransition.animateFloat(
         initialValue = 360f,
         targetValue = 0f,
         animationSpec = infiniteRepeatable(
@@ -743,7 +743,7 @@ fun InAppFloatingCharacterBubble(
         label = "floating_globe_counter_orbit"
     )
 
-    val wavePulse by infiniteTransition.animateFloat(
+    val wavePulseState = infiniteTransition.animateFloat(
         initialValue = 0.91f,
         targetValue = if (isActiveVoice) 1.18f else 1.03f,
         animationSpec = infiniteRepeatable(
@@ -756,7 +756,7 @@ fun InAppFloatingCharacterBubble(
         label = "floating_globe_pulse"
     )
 
-    val sonicWaveProgress by infiniteTransition.animateFloat(
+    val sonicWaveProgressState = infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
@@ -768,6 +768,8 @@ fun InAppFloatingCharacterBubble(
         ),
         label = "floating_sonic_wave"
     )
+
+    val floatingWavePath = remember { Path() }
 
     Box(
         contentAlignment = Alignment.Center,
@@ -786,6 +788,13 @@ fun InAppFloatingCharacterBubble(
             .testTag("in_app_floating_avatar_bubble")
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
+            val rotationAngle = rotationAngleState.value
+            val harmonicWavePhase = harmonicWavePhaseState.value
+            val hudOrbitDeg = hudOrbitDegState.value
+            val counterOrbitDeg = counterOrbitDegState.value
+            val wavePulse = wavePulseState.value
+            val sonicWaveProgress = sonicWaveProgressState.value
+
             val center = Offset(size.width * 0.5f, size.height * 0.46f)
             val baseRadius = size.minDimension * 0.31f
             val rmsBoost = 1f + rmsLevel * 0.28f
@@ -837,7 +846,8 @@ fun InAppFloatingCharacterBubble(
                     )
                 }
 
-                val wavePath = Path()
+                floatingWavePath.reset()
+                val wavePath = floatingWavePath
                 val waveSteps = 54
                 val dynamicWaveAmp = (3.0f + rmsLevel * 7.8f + (if (isSpeaking) 2.5f else 1.2f)).dp.toPx()
                 for (s in 0..waveSteps) {
