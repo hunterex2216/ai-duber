@@ -1,6 +1,7 @@
 package com.example.service
 
 import android.content.Context
+import android.content.Intent
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -12,6 +13,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -69,6 +71,9 @@ object ArcherMultimodalMcpServer {
     @Volatile
     private var cachedToken: String = ""
 
+    @Volatile
+    private var appContextRef: Context? = null
+
     private val _state = MutableStateFlow(ArcherMcpServerState())
     val state: StateFlow<ArcherMcpServerState> = _state.asStateFlow()
 
@@ -77,6 +82,7 @@ object ArcherMultimodalMcpServer {
      * Never writes the token value to system logs.
      */
     fun getOrCreateBearerToken(context: Context): String {
+        appContextRef = context.applicationContext
         val current = cachedToken
         if (current.length >= 32) return current
 
@@ -454,6 +460,110 @@ object ArcherMultimodalMcpServer {
                 )
             }
         )
+        put(
+            JSONObject().apply {
+                put("name", "workspace_list_files")
+                put("description", "List files and folders strictly inside Archer AI's private sandbox workspace (filesDir/linux_root/workspace).")
+                put(
+                    "inputSchema",
+                    JSONObject().apply {
+                        put("type", "object")
+                        put(
+                            "properties",
+                            JSONObject().put(
+                                "relative_path",
+                                JSONObject()
+                                    .put("type", "string")
+                                    .put("default", "")
+                                    .put("description", "Optional relative subdirectory inside workspace.")
+                            )
+                        )
+                    }
+                )
+            }
+        )
+        put(
+            JSONObject().apply {
+                put("name", "workspace_read_file")
+                put("description", "Read a UTF-8 text or code file strictly inside filesDir/linux_root/workspace (capped at 256 KB).")
+                put(
+                    "inputSchema",
+                    JSONObject().apply {
+                        put("type", "object")
+                        put(
+                            "properties",
+                            JSONObject().put(
+                                "relative_path",
+                                JSONObject()
+                                    .put("type", "string")
+                                    .put("description", "Relative file path inside workspace (e.g. index.html or src/app.js).")
+                            )
+                        )
+                        put("required", JSONArray().put("relative_path"))
+                    }
+                )
+            }
+        )
+        put(
+            JSONObject().apply {
+                put("name", "workspace_write_file")
+                put("description", "Create or write a UTF-8 text/code file strictly inside filesDir/linux_root/workspace.")
+                put(
+                    "inputSchema",
+                    JSONObject().apply {
+                        put("type", "object")
+                        put(
+                            "properties",
+                            JSONObject().apply {
+                                put(
+                                    "relative_path",
+                                    JSONObject()
+                                        .put("type", "string")
+                                        .put("description", "Relative file path inside workspace (e.g. calculator.html).")
+                                )
+                                put(
+                                    "content",
+                                    JSONObject()
+                                        .put("type", "string")
+                                        .put("description", "Full UTF-8 file content to write.")
+                                )
+                            }
+                        )
+                        put("required", JSONArray().put("relative_path").put("content"))
+                    }
+                )
+            }
+        )
+        put(
+            JSONObject().apply {
+                put("name", "android_perform_action")
+                put("description", "Safely perform an Android UI action (tap, swipe, back, home, or launch_app) via CubeAccessibilityService / PackageManager.")
+                put(
+                    "inputSchema",
+                    JSONObject().apply {
+                        put("type", "object")
+                        put(
+                            "properties",
+                            JSONObject().apply {
+                                put(
+                                    "action",
+                                    JSONObject()
+                                        .put("type", "string")
+                                        .put("enum", JSONArray().put("tap").put("swipe").put("back").put("home").put("launch_app"))
+                                        .put("description", "Android UI action to execute.")
+                                )
+                                put("x", JSONObject().put("type", "integer").put("description", "X coordinate for tap or swipe start."))
+                                put("y", JSONObject().put("type", "integer").put("description", "Y coordinate for tap or swipe start."))
+                                put("end_x", JSONObject().put("type", "integer").put("description", "End X coordinate for swipe."))
+                                put("end_y", JSONObject().put("type", "integer").put("description", "End Y coordinate for swipe."))
+                                put("package_name", JSONObject().put("type", "string").put("description", "Target Android package name for launch_app."))
+                            }
+                        )
+                        put("required", JSONArray().put("action"))
+                    }
+                )
+            }
+        )
     }
 
     private suspend fun executeToolCall(
@@ -520,7 +630,146 @@ object ArcherMultimodalMcpServer {
                 mcpToolResult(id, text = statusJson.toString(2), isError = false)
             }
 
+            "workspace_list_files" -> {
+                val ctx = appContextRef ?: return jsonRpcError(id, -32603, "MCP server context unavailable")
+                val relPath = args.optString("relative_path", "").trim()
+                val entries = AntigravityRuntimeManager.listWorkspaceFiles(ctx, relPath)
+                    ?: return mcpToolResult(
+                        id,
+                        text = JSONObject().put("ok", false).put("error", "Path traversal blocked or invalid path").toString(),
+                        isError = true
+                    )
+                val arr = JSONArray()
+                entries.forEach { e ->
+                    arr.put(
+                        JSONObject()
+                            .put("relative_path", e.relativePath)
+                            .put("name", e.name)
+                            .put("is_directory", e.isDirectory)
+                            .put("size_bytes", e.sizeBytes)
+                    )
+                }
+                val out = JSONObject()
+                    .put("ok", true)
+                    .put("relative_path", relPath)
+                    .put("count", entries.size)
+                    .put("entries", arr)
+                mcpToolResult(id, text = out.toString(), isError = false)
+            }
+
+            "workspace_read_file" -> {
+                val ctx = appContextRef ?: return jsonRpcError(id, -32603, "MCP server context unavailable")
+                val relPath = args.optString("relative_path", "").trim()
+                if (relPath.isBlank()) {
+                    return jsonRpcError(id, -32602, "Invalid params: 'relative_path' is required")
+                }
+                val (ok, result) = AntigravityRuntimeManager.readWorkspaceFile(ctx, relPath)
+                val out = JSONObject().put("ok", ok).put("relative_path", relPath)
+                if (ok) out.put("content", result).put("size_chars", result.length) else out.put("error", result)
+                mcpToolResult(id, text = out.toString(), isError = !ok)
+            }
+
+            "workspace_write_file" -> {
+                val ctx = appContextRef ?: return jsonRpcError(id, -32603, "MCP server context unavailable")
+                val relPath = args.optString("relative_path", "").trim()
+                if (relPath.isBlank() || !args.has("content")) {
+                    return jsonRpcError(id, -32602, "Invalid params: 'relative_path' and 'content' are required")
+                }
+                val content = args.optString("content", "")
+                val written = AntigravityRuntimeManager.writeWorkspaceFile(ctx, relPath, content)
+                    ?: return mcpToolResult(
+                        id,
+                        text = JSONObject()
+                            .put("ok", false)
+                            .put("error", "Write rejected (invalid/traversal path or exceeds 256 KB limit)")
+                            .toString(),
+                        isError = true
+                    )
+                val cleanRel = relPath.trimStart('/', '\\').replace('\\', '/')
+                if (cleanRel.endsWith(".html", ignoreCase = true) || cleanRel.endsWith(".htm", ignoreCase = true)) {
+                    AntigravityHubService.notifyHtmlWritten(cleanRel)
+                }
+                val out = JSONObject()
+                    .put("ok", true)
+                    .put("relative_path", cleanRel)
+                    .put("bytes_written", written.length())
+                    .put("preview_url", "http://${AntigravityHubService.HUB_HOST}:${AntigravityHubService.HUB_PORT}/preview/$cleanRel")
+                mcpToolResult(id, text = out.toString(), isError = false)
+            }
+
+            "android_perform_action" -> {
+                val ctx = appContextRef ?: return jsonRpcError(id, -32603, "MCP server context unavailable")
+                val action = args.optString("action", "").trim().lowercase(Locale.ROOT)
+                executeAndroidPerformAction(id, ctx, action, args)
+            }
+
             else -> jsonRpcError(id, -32602, "Unknown MCP tool: $toolName")
+        }
+    }
+
+    private suspend fun executeAndroidPerformAction(
+        id: Any,
+        ctx: Context,
+        action: String,
+        args: JSONObject
+    ): JSONObject {
+        val resultJson = JSONObject().put("action", action)
+        return when (action) {
+            "tap" -> {
+                val x = args.optInt("x", -1)
+                val y = args.optInt("y", -1)
+                if (x < 0 || y < 0) {
+                    return jsonRpcError(id, -32602, "Invalid params: non-negative 'x' and 'y' are required for tap")
+                }
+                val svc = AccessibilityAutomationBus.serviceInstance
+                    ?: return mcpToolResult(id, resultJson.put("ok", false).put("error", "CubeAccessibilityService is not active").toString(), isError = true)
+                val ok = withContext(Dispatchers.Main) { svc.performAgentTap(x, y, "MCP Tap") }
+                mcpToolResult(id, resultJson.put("ok", ok).put("x", x).put("y", y).toString(), isError = !ok)
+            }
+
+            "swipe" -> {
+                val x = args.optInt("x", -1)
+                val y = args.optInt("y", -1)
+                val endX = args.optInt("end_x", -1)
+                val endY = args.optInt("end_y", -1)
+                if (x < 0 || y < 0 || endX < 0 || endY < 0) {
+                    return jsonRpcError(id, -32602, "Invalid params: 'x', 'y', 'end_x', 'end_y' are required for swipe")
+                }
+                val svc = AccessibilityAutomationBus.serviceInstance
+                    ?: return mcpToolResult(id, resultJson.put("ok", false).put("error", "CubeAccessibilityService is not active").toString(), isError = true)
+                val ok = withContext(Dispatchers.Main) { svc.performAgentSwipe(x, y, endX, endY) }
+                mcpToolResult(
+                    id,
+                    resultJson.put("ok", ok).put("x", x).put("y", y).put("end_x", endX).put("end_y", endY).toString(),
+                    isError = !ok
+                )
+            }
+
+            "back", "home" -> {
+                val svc = AccessibilityAutomationBus.serviceInstance
+                    ?: return mcpToolResult(id, resultJson.put("ok", false).put("error", "CubeAccessibilityService is not active").toString(), isError = true)
+                val ok = withContext(Dispatchers.Main) { svc.performAgentGlobalAction(action.uppercase(Locale.ROOT)) }
+                mcpToolResult(id, resultJson.put("ok", ok).toString(), isError = !ok)
+            }
+
+            "launch_app" -> {
+                val pkg = args.optString("package_name", "").trim()
+                if (pkg.isBlank() || !Regex("^[a-zA-Z0-9._-]+$").matches(pkg)) {
+                    return jsonRpcError(id, -32602, "Invalid params: valid 'package_name' is required for launch_app")
+                }
+                val launchIntent = ctx.packageManager.getLaunchIntentForPackage(pkg)
+                if (launchIntent == null) {
+                    return mcpToolResult(id, resultJson.put("ok", false).put("error", "App not installed or not launchable: $pkg").toString(), isError = true)
+                }
+                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val ok = runCatching {
+                    ctx.startActivity(launchIntent)
+                    true
+                }.getOrDefault(false)
+                mcpToolResult(id, resultJson.put("ok", ok).put("package_name", pkg).toString(), isError = !ok)
+            }
+
+            else -> jsonRpcError(id, -32602, "Unsupported android_perform_action: '$action'")
         }
     }
 

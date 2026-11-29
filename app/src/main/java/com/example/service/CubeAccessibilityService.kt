@@ -913,6 +913,29 @@ class CubeAccessibilityService : AccessibilityService() {
     }
 
     /**
+     * Dispatches a smooth coordinate swipe gesture from (startX, startY) to (endX, endY).
+     */
+    fun performAgentSwipe(startX: Int, startY: Int, endX: Int, endY: Int, durationMs: Long = 240L): Boolean {
+        val dm = resources.displayMetrics
+        val maxW = dm.widthPixels.coerceAtLeast(720) - 8
+        val maxH = dm.heightPixels.coerceAtLeast(1280) - 16
+        val sx = startX.coerceIn(8, maxW).toFloat()
+        val sy = startY.coerceIn(16, maxH).toFloat()
+        val ex = endX.coerceIn(8, maxW).toFloat()
+        val ey = endY.coerceIn(16, maxH).toFloat()
+        TouchEffectOverlay.swipe(sx, sy, ex, ey)
+        AccessibilityAutomationBus.updateTouchTelemetry("এজেন্ট সোয়াইপ: (${sx.toInt()},${sy.toInt()}) -> (${ex.toInt()},${ey.toInt()})")
+        val path = Path().apply {
+            moveTo(sx, sy)
+            lineTo(ex, ey)
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(80L, 1200L)))
+            .build()
+        return dispatchGesture(gesture, null, null)
+    }
+
+    /**
      * Focuses/clicks the target editable field at (cx, cy), auto-expanding collapsible search bars if needed,
      * and inputs text via ACTION_SET_TEXT (with clipboard + ACTION_PASTE fallback).
      */

@@ -44,6 +44,14 @@ data class AntigravitySandboxInfo(
     val lastSyncedAt: String = ""
 )
 
+data class WorkspaceFileEntry(
+    val relativePath: String,
+    val name: String,
+    val isDirectory: Boolean,
+    val sizeBytes: Long,
+    val lastModifiedMs: Long
+)
+
 /**
  * Manages Archer AI's private Antigravity workspace (`filesDir/linux_root`) and automatic
  * MCP client configuration (`settings.json` & `mcp_config.json`) wired to Step 1's local
@@ -347,22 +355,135 @@ object AntigravityRuntimeManager {
         }
     }
 
+    const val MAX_WORKSPACE_FILE_BYTES = 256 * 1024
+
+    /**
+     * Resolves a relative path strictly inside `filesDir/linux_root/workspace` using canonical
+     * path validation, blocking `../` traversal, null bytes, and symlink escapes.
+     */
+    fun resolveSafeWorkspaceFile(
+        context: Context,
+        relativePath: String,
+        allowRootDir: Boolean = false
+    ): File? {
+        val workspace = workspaceDir(context).apply { if (!exists()) mkdirs() }
+        val raw = relativePath.trim()
+        if (raw.contains('\u0000')) return null
+        val cleanRel = raw.trimStart('/', '\\').replace('\\', '/')
+        if (cleanRel.isBlank()) {
+            return if (allowRootDir) workspace else null
+        }
+        val baseCanonical = runCatching { workspace.canonicalPath }.getOrNull() ?: return null
+        val target = File(workspace, cleanRel)
+        val targetCanonical = runCatching { target.canonicalPath }.getOrNull() ?: return null
+        val isRoot = targetCanonical == baseCanonical
+        val isInside = targetCanonical.startsWith(baseCanonical + File.separator)
+        if (!isInside && !(allowRootDir && isRoot)) return null
+        return target
+    }
+
+    fun workspaceFileExists(context: Context, relativePath: String): Boolean {
+        val target = resolveSafeWorkspaceFile(context, relativePath, allowRootDir = false) ?: return false
+        return target.isFile
+    }
+
+    /**
+     * Lists direct children of a directory strictly inside `filesDir/linux_root/workspace`.
+     */
+    fun listWorkspaceFiles(context: Context, relativePath: String = ""): List<WorkspaceFileEntry>? {
+        val workspace = workspaceDir(context).apply { if (!exists()) mkdirs() }
+        val baseCanonical = runCatching { workspace.canonicalPath }.getOrNull() ?: return null
+        val dir = resolveSafeWorkspaceFile(context, relativePath, allowRootDir = true) ?: return null
+        if (!dir.exists() || !dir.isDirectory) return emptyList()
+
+        val children = dir.listFiles().orEmpty()
+        return children
+            .mapNotNull { file ->
+                val canon = runCatching { file.canonicalPath }.getOrNull() ?: return@mapNotNull null
+                if (!canon.startsWith(baseCanonical + File.separator)) return@mapNotNull null
+                val rel = canon.removePrefix(baseCanonical + File.separator).replace(File.separatorChar, '/')
+                WorkspaceFileEntry(
+                    relativePath = rel,
+                    name = file.name,
+                    isDirectory = file.isDirectory,
+                    sizeBytes = if (file.isFile) file.length() else 0L,
+                    lastModifiedMs = file.lastModified()
+                )
+            }
+            .sortedWith(compareByDescending<WorkspaceFileEntry> { it.isDirectory }.thenBy { it.name.lowercase(Locale.ROOT) })
+    }
+
+    /**
+     * Recursively lists workspace files (bounded to 200 entries) for the Files & Code Explorer
+     * and HTML Preview file picker.
+     */
+    fun listAllWorkspaceFilesRecursive(context: Context, maxEntries: Int = 200): List<WorkspaceFileEntry> {
+        val workspace = workspaceDir(context).apply { if (!exists()) mkdirs() }
+        val baseCanonical = runCatching { workspace.canonicalPath }.getOrNull() ?: return emptyList()
+        val result = ArrayList<WorkspaceFileEntry>()
+        val queue = ArrayDeque<File>()
+        queue.add(workspace)
+
+        while (queue.isNotEmpty() && result.size < maxEntries) {
+            val dir = queue.removeFirst()
+            val items = dir.listFiles().orEmpty().sortedWith(
+                compareByDescending<File> { it.isDirectory }.thenBy { it.name.lowercase(Locale.ROOT) }
+            )
+            for (child in items) {
+                if (result.size >= maxEntries) break
+                val canon = runCatching { child.canonicalPath }.getOrNull() ?: continue
+                if (!canon.startsWith(baseCanonical + File.separator)) continue
+                val rel = canon.removePrefix(baseCanonical + File.separator).replace(File.separatorChar, '/')
+                result.add(
+                    WorkspaceFileEntry(
+                        relativePath = rel,
+                        name = child.name,
+                        isDirectory = child.isDirectory,
+                        sizeBytes = if (child.isFile) child.length() else 0L,
+                        lastModifiedMs = child.lastModified()
+                    )
+                )
+                if (child.isDirectory) {
+                    queue.add(child)
+                }
+            }
+        }
+        return result
+    }
+
+    /**
+     * Reads a UTF-8 text/code file strictly inside `filesDir/linux_root/workspace` with a 256 KB cap.
+     */
+    fun readWorkspaceFile(
+        context: Context,
+        relativePath: String,
+        maxBytes: Int = MAX_WORKSPACE_FILE_BYTES
+    ): Pair<Boolean, String> {
+        val target = resolveSafeWorkspaceFile(context, relativePath, allowRootDir = false)
+            ?: return false to "Invalid or blocked workspace path."
+        if (!target.exists() || !target.isFile) {
+            return false to "File not found: $relativePath"
+        }
+        if (target.length() > maxBytes.toLong()) {
+            return false to "File exceeds safe read limit (${maxBytes / 1024} KB)."
+        }
+        return runCatching {
+            true to target.readText(StandardCharsets.UTF_8)
+        }.getOrElse { e ->
+            false to "Read failed: ${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
     /**
      * Safely writes a file strictly inside `filesDir/linux_root/workspace` with canonical path
-     * confinement to prevent path traversal.
+     * confinement and a 256 KB size cap.
      */
     fun writeWorkspaceFile(context: Context, relativePath: String, content: String): File? {
-        val workspace = workspaceDir(context).apply { if (!exists()) mkdirs() }
-        val cleanRel = relativePath.trim().trimStart('/').replace('\\', '/')
-        if (cleanRel.isBlank()) return null
-        val target = File(workspace, cleanRel)
-        val baseCanonical = workspace.canonicalPath
-        val targetCanonical = target.canonicalPath
-        if (targetCanonical != baseCanonical && !targetCanonical.startsWith(baseCanonical + File.separator)) {
-            return null
-        }
+        val bytes = content.toByteArray(StandardCharsets.UTF_8)
+        if (bytes.size > MAX_WORKSPACE_FILE_BYTES) return null
+        val target = resolveSafeWorkspaceFile(context, relativePath, allowRootDir = false) ?: return null
         target.parentFile?.mkdirs()
-        target.writeText(content, StandardCharsets.UTF_8)
+        target.writeBytes(bytes)
         return target
     }
 
